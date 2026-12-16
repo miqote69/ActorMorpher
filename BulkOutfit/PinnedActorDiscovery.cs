@@ -10,6 +10,12 @@ internal sealed class PinnedActorDiscovery
     private Dictionary<Availability, Observation> previous = [];
     private long regularScan;
 
+    // The field child can lose its draw object before the GPose child is created.
+    internal static ActorSnapshot? GPoseMinion(ActorEntry actor)
+        => actor.IsOwnMinion
+            ? actor.Representations.FirstOrDefault(static s => s.IsOwnMinion && s.RepresentationKey.IsGPoseRepresentation)
+            : null;
+
     internal IReadOnlyList<ActorEntry> GetCandidates(IReadOnlyList<ActorEntry> actors,
         Func<ActorEntry, bool> isPinned, long now, ref long nextScanTick)
     {
@@ -21,7 +27,8 @@ internal sealed class PinnedActorDiscovery
 
         nextScanTick = now + ScanIntervalMilliseconds;
         regularScan++;
-        return actors.Where(static actor => !actor.Current.MinionSwitchPending).ToArray();
+        return actors.Where(static actor => !actor.Current.MinionSwitchPending
+            && GPoseMinion(actor)?.MinionSwitchPending != true).ToArray();
     }
 
     internal ActorEntry? FindNext(IReadOnlyList<ActorEntry> actors, Func<ActorEntry, bool> isPinned)
@@ -30,14 +37,15 @@ internal sealed class PinnedActorDiscovery
         ActorEntry? discovered = null;
         foreach (var actor in actors)
         {
-            var snapshot = actor.Current;
-            if (snapshot.MinionSwitchPending)
+            var poseMinion = GPoseMinion(actor);
+            var snapshot = poseMinion ?? actor.Current;
+            if (snapshot.MinionSwitchPending || actor.Current.MinionSwitchPending)
                 continue;
             var minion = snapshot.ObjectKind == ObjectKind.Companion;
             var npc = snapshot.ObjectKind is ObjectKind.EventNpc or ObjectKind.BattleNpc;
             var availability = new Availability(actor.Key, snapshot.RepresentationKey,
                 snapshot.NpcAttachment, snapshot.MinionOwnerContentId, snapshot.CurrentAppearance is not null,
-                minion ? snapshot.EquipmentLoadRevision : 0);
+                minion ? snapshot.EquipmentLoadRevision : 0, poseMinion?.GPoseMinionLinkVersion);
             var known = previous.TryGetValue(availability, out var last);
             // Follow initialization until the ordinary scan takes over. A pin apply
             // can move that scan back while additional equipment is still loading.
@@ -67,7 +75,8 @@ internal sealed class PinnedActorDiscovery
     }
 
     private readonly record struct Availability(LogicalActorKey Actor, ActorRepresentationKey Representation,
-        NpcAttachmentKey? Attachment, ulong MinionOwnerContentId, bool Drawable, long EquipmentLoadRevision);
+        NpcAttachmentKey? Attachment, ulong MinionOwnerContentId, bool Drawable, long EquipmentLoadRevision,
+        long? GPoseMinionLinkVersion);
 
     private readonly record struct Observation(ImmutableArray<ulong> Equipment, long EquipmentLoadRevision,
         long? NpcArrivalScan);

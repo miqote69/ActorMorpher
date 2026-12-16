@@ -74,6 +74,48 @@ public sealed class RedrawCoordinatorTests
     }
 
     [Fact]
+    public void GPoseMinionConvertedAfterQueueingOnlyUpdatesSlotsBeforeDisable()
+    {
+        var fixture = new Fixture();
+        var actor = fixture.Resolver.Snapshot;
+        var target = actor with
+        {
+            ObjectKind = ObjectKind.Companion, IsOwnMinion = true, IsLocalPlayer = false,
+            RepresentationKey = actor.RepresentationKey with
+            {
+                ObjectIndex = 204, IsGPoseRepresentation = true, TerritoryId = fixture.Context.TerritoryId,
+            },
+            CurrentAppearance = Appearance(797, 1),
+        };
+        var pin = AppearanceData.Create(0, ModelCategory.Human, 0, AppearanceCompleteness.Complete,
+            new byte[26], [70610, 0, 66202, 1694564669, 71673, 0, 0, 0, 0, 0], 1, 0, 0, true, 0, true);
+        var changed = pin with { Equipment = [0, 74590, 0, 0, 0, 0, 0, 0, 0, 0] };
+        fixture.Resolver.Snapshot = target;
+        using var coordinator = fixture.CreateCoordinator();
+        using var service = new AppearanceApplyService(
+            fixture.Resolver, fixture.Context, coordinator, NullDiagnosticLog.Instance);
+        var writes = 0;
+        bool? Apply(ActorSnapshot current) => Plugin.TryApplyConvertedMinionOutfit(current.CurrentAppearance, pin,
+            (_, outfit) =>
+            {
+                Assert.Equal(pin.Equipment.AsEnumerable(), outfit.Equipment.Select(ActorRegistry.ToEquipmentModelValue));
+                writes++;
+                return true;
+            });
+        Assert.Null(Apply(target)); // Standalone: a real model difference still needs the normal redraw.
+        Assert.True(Apply(target with { CurrentAppearance = pin }));
+        Assert.Equal(0, writes);
+        Assert.True(service.TryApplyEquipmentPaste(target, pin, Apply, out _, out _));
+        coordinator.ProcessNextFrame();
+        fixture.Resolver.Snapshot = target with { CurrentAppearance = changed };
+        coordinator.ProcessNextFrame();
+        Assert.Equal(RedrawStage.Completed, coordinator.LastResult?.Stage);
+        Assert.Equal(1, writes);
+        Assert.Equal(0, fixture.Backend.DisableCount);
+        Assert.Equal(0, fixture.Backend.EnableCount);
+    }
+
+    [Fact]
     public void CutsceneModelRecreationCannotInterveneBetweenDisableAndSelectedAppearanceEnable()
     {
         var fixture = new Fixture();

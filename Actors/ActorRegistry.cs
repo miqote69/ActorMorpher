@@ -12,8 +12,6 @@ namespace ActorMorpher.Actors;
 
 public sealed unsafe class ActorRegistry : IDisposable
 {
-    internal const int GPoseLocalPlayerSlot = 201;
-
     private readonly IObjectTable objectTable;
     private readonly IClientState clientState;
     private readonly IFramework framework;
@@ -100,7 +98,8 @@ public sealed unsafe class ActorRegistry : IDisposable
         var obj = objectTable[key.ObjectIndex];
         if (obj is null || obj.GameObjectId != key.GameObjectId || obj.EntityId != key.EntityId)
             return null;
-        var fresh = CreateSnapshot(obj, clientState.TerritoryType, null, nint.Zero, expected.NpcFollower);
+        var fresh = CreateSnapshot(obj, clientState.TerritoryType, null, nint.Zero, expected.NpcFollower,
+            expected: expected);
         var appearance = DescribeRenderedAppearance(expected, fresh);
         if (forCustomize && appearance is { Category: ModelCategory.Human })
             appearance = CaptureCustomizeEquipment(appearance,
@@ -249,10 +248,12 @@ public sealed unsafe class ActorRegistry : IDisposable
         if (!clientState.IsGPosing || logicalKey.ObjectKind != ObjectKind.Pc)
             return false;
 
-        var candidate = objectTable[GPoseLocalPlayerSlot];
-        if (candidate is null
-            || candidate.Address == nint.Zero
-            || candidate.ObjectKind != ObjectKind.Pc)
+        var address = NativeGPose.LocalPlayerAddress();
+        if (address == 0)
+            return false;
+        var candidate = objectTable.ClientObjects.FirstOrDefault(obj => obj.Address == address
+            && obj.ObjectKind == ObjectKind.Pc && obj.IsValid());
+        if (candidate is null)
             return false;
 
         var created = CreateSnapshot(candidate, clientState.TerritoryType, null, nint.Zero);
@@ -262,12 +263,8 @@ public sealed unsafe class ActorRegistry : IDisposable
         var mapped = created with
         {
             LogicalKey = logicalKey,
-            RepresentationKey = new ActorRepresentationKey(
-                GPoseLocalPlayerSlot,
-                candidate.GameObjectId,
-                candidate.EntityId,
-                true,
-                clientState.TerritoryType),
+            RepresentationKey = created.RepresentationKey with { IsGPoseRepresentation = true },
+            ContinuityKey = null,
             IsLocalPlayer = true,
         };
         IReadOnlyDictionary<(LogicalActorKey, ActorRepresentationKey), AppearanceData> retainedAppearances;
@@ -353,9 +350,11 @@ public sealed unsafe class ActorRegistry : IDisposable
         IReadOnlyDictionary<ActorRepresentationKey, LogicalActorKey> mappings;
         IReadOnlyDictionary<(LogicalActorKey, ActorRepresentationKey), AppearanceData> retainedAppearances;
         IReadOnlyList<ActorEntry> previousEntries;
+        long nextVersion;
         lock (syncRoot)
         {
             previousEntries = entries;
+            nextVersion = publicationVersion + 1;
             mappings = gposeMappings;
             retainedAppearances = entries
                 .SelectMany(static entry => entry.Representations)
@@ -365,9 +364,15 @@ public sealed unsafe class ActorRegistry : IDisposable
 
         TryWriteFirstAppliedSnapshotDiagnostics(previousEntries, snapshots);
 
+        var isGPosing = clientState.IsGPosing;
+        if (isGPosing && localPlayer is not null)
+            NativeGPose.MapLocalActors(snapshots, localPlayer.Address, NativeGPose.LocalPlayerAddress(),
+                previousEntries, nextVersion);
+
         var mappedSnapshots = snapshots.Select(snapshot =>
         {
-            if (!mappings.TryGetValue(snapshot.RepresentationKey, out var logicalKey))
+            if (!isGPosing || snapshot.IsLocalPlayer || snapshot.IsOwnMinion || snapshot.NpcFollower is not null
+                || !mappings.TryGetValue(snapshot.RepresentationKey, out var logicalKey))
                 return RetainOutfitDescriptors(RetainManagedAppearance(snapshot, retainedAppearances, getRetainedAppearance));
 
             var mapped = snapshot with
@@ -413,7 +418,8 @@ public sealed unsafe class ActorRegistry : IDisposable
         ulong? localPlayerId,
         nint localPlayerChildObjectAddress,
         NpcFollowerIdentity? currentFollower = null,
-        string? displayName = null)
+        string? displayName = null,
+        ActorSnapshot? expected = null)
     {
         if (obj.Address == nint.Zero)
             return null;
@@ -473,6 +479,14 @@ public sealed unsafe class ActorRegistry : IDisposable
             EquipmentLoadRevision = obj.ObjectKind is ObjectKind.Companion or ObjectKind.EventNpc or ObjectKind.BattleNpc
                 ? GetEquipmentLoadRevision?.Invoke(obj.Address, objectIndex) ?? 0 : 0,
         };
+
+        if (expected is { RepresentationKey.IsGPoseRepresentation: true }
+            && (expected.IsLocalPlayer || expected.IsOwnMinion))
+        {
+            if (NativeGPose.ReadLocalCopy(snapshot, expected) is not { } copy)
+                return null;
+            snapshot = copy;
+        }
 
         var characterBase = ((NativeGameObject*)native)->GetCharacterBase();
         if (characterBase is null)

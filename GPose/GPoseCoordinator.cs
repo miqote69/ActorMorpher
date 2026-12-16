@@ -99,15 +99,13 @@ public sealed class GPoseCoordinator : IDisposable
                 State = GPoseState.ResolvingMappings;
                 break;
             case GPoseState.ResolvingMappings:
-                var mappings = mappingResolver.Resolve(normalActors, registry.Entries).ToDictionary();
-                var localSource = normalActors.FirstOrDefault(static actor => actor.IsLocalPlayer);
-                ActorSnapshot? directLocalPlayer = null;
-                var directLocalPlayerFound = localSource is not null
-                    && registry.TryGetGPoseLocalPlayer(localSource.Key, out directLocalPlayer);
-                if (directLocalPlayerFound)
-                    mappings[directLocalPlayer!.RepresentationKey] = localSource!.Key;
+                var mappings = mappingResolver.Resolve(normalActors, registry.Entries);
+                var localCopies = registry.Entries.Where(static actor => actor.IsLocalPlayer || actor.IsOwnMinion)
+                    .SelectMany(static actor => actor.Representations)
+                    .Where(static snapshot => snapshot.RepresentationKey.IsGPoseRepresentation).ToArray();
+                var directLocalPlayer = localCopies.FirstOrDefault(static snapshot => snapshot.IsLocalPlayer);
                 registry.SetGPoseMappings(mappings);
-                MappingCount = mappings.Count;
+                MappingCount = mappings.Count + localCopies.Length;
                 diagnostics.Write(new DiagnosticLogEntry
                 {
                     EventId = DiagnosticEventIds.GPoseMappingResolved,
@@ -119,10 +117,8 @@ public sealed class GPoseCoordinator : IDisposable
                         ["normalActorCount"] = normalActors.Count,
                         ["currentActorCount"] = registry.Entries.Count,
                         ["currentRepresentationCount"] = registry.Entries.Sum(static actor => actor.Representations.Count),
-                        ["directLocalPlayerFound"] = directLocalPlayerFound,
-                        ["directLocalPlayerIndex"] = directLocalPlayerFound
-                            ? directLocalPlayer!.RepresentationKey.ObjectIndex
-                            : null,
+                        ["directLocalPlayerFound"] = directLocalPlayer is not null,
+                        ["directLocalPlayerIndex"] = directLocalPlayer?.RepresentationKey.ObjectIndex,
                     },
                 });
                 State = GPoseState.ApplyingOverrides;

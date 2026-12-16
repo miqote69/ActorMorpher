@@ -27,6 +27,7 @@ public sealed record ActorSnapshot(
     public ulong MinionOwnerContentId { get; init; }
     internal NpcFollowerIdentity? NpcFollower { get; init; }
     internal ActorInstance? Instance { get; init; }
+    internal long? GPoseMinionLinkVersion { get; init; }
     internal long EquipmentLoadRevision { get; init; }
     internal bool MinionSwitchPending { get; init; }
 

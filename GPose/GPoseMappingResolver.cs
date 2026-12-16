@@ -1,32 +1,30 @@
-using Dalamud.Game.ClientState.Objects.Enums;
-
 namespace ActorMorpher.GPose;
 
 public sealed class GPoseMappingResolver
 {
-    private const ushort GPoseLocalPlayerIndex = 201;
-
     public IReadOnlyDictionary<ActorRepresentationKey, LogicalActorKey> Resolve(
         IReadOnlyList<ActorEntry> normalActors,
         IReadOnlyList<ActorEntry> currentActors)
     {
         var result = new Dictionary<ActorRepresentationKey, LogicalActorKey>();
-        var candidates = currentActors.SelectMany(static actor => actor.Representations).ToArray();
+        // The local pair is linked by the controller during each registry refresh. Neither
+        // side of that pair can be a lookalike for another actor (including a follower).
+        var candidates = currentActors.Where(static actor => !actor.IsLocalPlayer && !actor.IsOwnMinion)
+            .SelectMany(static actor => actor.Representations)
+            .Where(static candidate => candidate.NpcFollower is null)
+            .ToArray();
 
         foreach (var source in normalActors)
         {
+            if (source.IsLocalPlayer || source.IsOwnMinion || source.Current.NpcFollower is not null)
+                continue;
             var sourceSnapshot = source.Current;
             var available = candidates
                 .Where(candidate => candidate.RepresentationKey.ObjectIndex != source.Key.OriginalObjectIndex)
                 .Where(candidate => !result.ContainsKey(candidate.RepresentationKey))
                 .ToArray();
 
-            var match = source.IsLocalPlayer
-                ? Unique(available, static candidate =>
-                    candidate.RepresentationKey.ObjectIndex == GPoseLocalPlayerIndex
-                    && candidate.ObjectKind == ObjectKind.Pc)
-                : null;
-            match ??= Unique(available, candidate => source.Key.GameObjectId != 0
+            var match = Unique(available, candidate => source.Key.GameObjectId != 0
                     && candidate.RepresentationKey.GameObjectId == source.Key.GameObjectId)
                 ?? Unique(available, candidate => source.Key.EntityId is not 0 and not 0xE0000000
                     && candidate.RepresentationKey.EntityId == source.Key.EntityId)

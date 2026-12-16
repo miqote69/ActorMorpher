@@ -103,11 +103,11 @@ public sealed partial class Plugin : IDalamudPlugin
     private uint pinnedOutfitTerritory;
     private ulong pinnedOutfitOwner;
     private LogicalActorKey? pinnedOutfitOperationActor;
-    private OutfitData? pinnedOutfitOperationObservedState;
-    private readonly Dictionary<LogicalActorKey, OutfitData> failedPinnedOutfitReapplyStates = new();
+    private PinObservation<OutfitData>? pinnedOutfitOperationObservedState;
+    private readonly Dictionary<LogicalActorKey, PinObservation<OutfitData>> failedPinnedOutfitReapplyStates = new();
     private LogicalActorKey? pinnedAppearanceOperationActor;
-    private AppearanceData? pinnedAppearanceOperationObservedState;
-    private readonly Dictionary<LogicalActorKey, AppearanceData> failedPinnedAppearanceStates = new();
+    private PinObservation<AppearanceData>? pinnedAppearanceOperationObservedState;
+    private readonly Dictionary<LogicalActorKey, PinObservation<AppearanceData>> failedPinnedAppearanceStates = new();
     private readonly HashSet<LogicalActorKey> pendingActorRestoreRedraws = new();
     private string restoreStatus = string.Empty;
     private ModelPreviewSelectionKey? previewTextureSelection;
@@ -1754,6 +1754,13 @@ public sealed partial class Plugin : IDalamudPlugin
         aliasCommandRegistration.EnsureRegistered();
     }
 
+    // A cancelled GPose operation belongs to that copy, even if the next one has the same gear.
+    internal readonly record struct PinObservation<T>(T State, long? GPoseMinionLinkVersion)
+    {
+        internal bool Matches(T current, long? linkVersion, Func<T, T, bool> equals)
+            => GPoseMinionLinkVersion == linkVersion && equals(current, State);
+    }
+
     private bool TryReapplyPinnedOutfit(long now)
     {
         if ((pinnedOutfitStore.Count == 0 && !pinnedOutfitStore.HasSharedNpcEquipment)
@@ -1769,6 +1776,8 @@ public sealed partial class Plugin : IDalamudPlugin
         {
             OutfitData desired;
             OutfitData current;
+            var poseMinion = PinnedActorDiscovery.GPoseMinion(actor);
+            var poseLink = poseMinion?.GPoseMinionLinkVersion;
             var shareEquipment = pinnedOutfitStore.TryGetSharedNpcEquipment(actor, out var sharedEquipment);
             var shareCustomize = pinnedOutfitStore.TryGetSharedNpcCustomize(actor, out var sharedCustomize);
             var hasPinnedAppearance = pinnedOutfitStore.TryGetAppearanceForCurrentJob(actor, out var pinnedAppearance);
@@ -1790,14 +1799,14 @@ public sealed partial class Plugin : IDalamudPlugin
                     failedPinnedOutfitReapplyStates.Remove(actor.Key);
                 }
                 if (failedPinnedAppearanceStates.TryGetValue(actor.Key, out var failed)
-                    && PinnedOutfitStore.AppearanceEquals(rendered, failed))
+                    && failed.Matches(rendered, poseLink, PinnedOutfitStore.AppearanceEquals))
                     continue;
                 if (shareCustomize && CanApplySharedCustomizeDirectly(rendered, pinnedAppearance))
                 {
                     pinnedOutfitStore.MarkSharedNpcEquipmentAttempted(actor);
                     if (!TryApplySharedCustomizeDirectly(representation, rendered, sharedCustomize, out var applied))
                     {
-                        failedPinnedAppearanceStates[actor.Key] = rendered;
+                        failedPinnedAppearanceStates[actor.Key] = new(rendered, poseLink);
                         continue;
                     }
                     rendered = applied;
@@ -1815,11 +1824,11 @@ public sealed partial class Plugin : IDalamudPlugin
                     pinnedOutfitStore.MarkSharedNpcEquipmentAttempted(actor);
                     var started = !hasPinnedAppearance && shareEquipment && !shareCustomize
                         ? TryPasteEquipment(representation, sharedEquipment, out _, out _)
-                        : appearanceApplyService.TryApply(actor.Key, pinnedAppearance, out _);
+                        : TryApplyPinnedAppearance(representation, rendered, pinnedAppearance);
                     if (!started)
                         continue;
                     pinnedAppearanceOperationActor = actor.Key;
-                    pinnedAppearanceOperationObservedState = rendered;
+                    pinnedAppearanceOperationObservedState = new(rendered, poseLink);
                     return true;
                 }
                 // An equipment-only difference uses the existing slot operation and its
@@ -1827,12 +1836,12 @@ public sealed partial class Plugin : IDalamudPlugin
                 pinnedOutfitStore.MarkSharedNpcEquipmentAttempted(actor);
                 if (!ApplyMatchingWeaponDyes(representation, rendered, pinnedAppearance, out _))
                 {
-                    failedPinnedAppearanceStates[actor.Key] = rendered;
+                    failedPinnedAppearanceStates[actor.Key] = new(rendered, poseLink);
                     continue;
                 }
                 current = renderedOutfit;
             }
-            else if (actor.Current.Race is null
+            else if ((poseMinion ?? actor.Current).Race is null
                 || !pinnedOutfitStore.TryGet(actor, out desired)
                 || !bulkOutfitService.TryCaptureOutfit(actor.Key, out current))
                 continue;
@@ -1840,7 +1849,7 @@ public sealed partial class Plugin : IDalamudPlugin
             desired = desired.WithCurrentEarVisibility(current);
             if (failedPinnedOutfitReapplyStates.TryGetValue(actor.Key, out var failedState))
             {
-                if (OutfitDataValueComparer.AreEqual(current, failedState))
+                if (failedState.Matches(current, poseLink, OutfitDataValueComparer.AreEqual))
                     continue;
                 failedPinnedOutfitReapplyStates.Remove(actor.Key);
             }
@@ -1854,7 +1863,7 @@ public sealed partial class Plugin : IDalamudPlugin
             if (!bulkOutfitService.StartPersistentApply(actor.Key, desired, out _))
                 continue;
             pinnedOutfitOperationActor = actor.Key;
-            pinnedOutfitOperationObservedState = current;
+            pinnedOutfitOperationObservedState = new(current, poseLink);
             diagnosticRouter.Write(new DiagnosticLogEntry
             {
                 EventId = DiagnosticEventIds.BulkBatchStarted,
@@ -1873,6 +1882,31 @@ public sealed partial class Plugin : IDalamudPlugin
             return true;
         }
         return false;
+    }
+
+    private bool TryApplyPinnedAppearance(ActorSnapshot target, AppearanceData rendered, AppearanceData pin)
+    {
+        if (!target.IsOwnMinion || !target.RepresentationKey.IsGPoseRepresentation
+            || rendered.Category == ModelCategory.Human || pin.Category != ModelCategory.Human)
+            return appearanceApplyService.TryApply(target.LogicalKey, pin, out _);
+
+        // The native minion can become a Human between discovery and the queued Disable.
+        // Reuse the existing in-place equipment path at that boundary, without another redraw.
+        return appearanceApplyService.TryApplyEquipmentPaste(target, pin, current =>
+            TryApplyConvertedMinionOutfit(actorRegistry.CaptureCurrentAppearance(current), pin,
+                (live, outfit) => ApplyMatchingWeaponDyes(current, live, pin, out _)
+                    && outfitMemory.TryApply(current, outfit)), out _, out _);
+    }
+
+    internal static bool? TryApplyConvertedMinionOutfit(AppearanceData? live, AppearanceData pin,
+        Func<AppearanceData, OutfitData, bool> apply)
+    {
+        if (live is null || !PinnedOutfitStore.CanMaintainWithOutfit(live, pin)
+            || EquipmentDisplayFormatting.CreateHumanOutfit(live) is not { } current
+            || EquipmentDisplayFormatting.CreateHumanOutfit(pin) is not { } desired)
+            return null;
+        return PinnedOutfitStore.AppearanceEquals(live, pin)
+            || apply(live, desired.WithCurrentEarVisibility(current));
     }
 
     private bool ApplyMatchingWeaponDyes(ActorSnapshot actor, AppearanceData current, AppearanceData desired,
