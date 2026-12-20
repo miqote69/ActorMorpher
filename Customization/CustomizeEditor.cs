@@ -392,7 +392,7 @@ internal static class CustomizeEditor
             {
                 ImGui.SetNextItemWidth(Math.Min(250, ImGui.GetContentRegionAvail().X));
                 if (ImGui.ColorPicker3($"##customize-free-color-{index}", ref rgb,
-                    ImGuiColorEditFlags.PickerHueBar | ImGuiColorEditFlags.NoInputs
+                    ImGuiColorEditFlags.PickerHueBar | ImGuiColorEditFlags.DisplayHex
                     | ImGuiColorEditFlags.NoSidePreview | ImGuiColorEditFlags.NoSmallPreview))
                     draft.SetColor(index, rgb);
             }

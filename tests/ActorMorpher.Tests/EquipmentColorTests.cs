@@ -10,6 +10,81 @@ namespace ActorMorpher.Tests;
 
 public class EquipmentColorTests
 {
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    [InlineData(1, false)]
+    public void CopiedDyeOffUsesEquipmentFinishAndOriginalRestoresStainFinish(int channel, bool useStainTint)
+    {
+        // e6072 v1, legacy shader. Rows 15 and 5 both use template 200.
+        var material = new Half[32 * 32];
+        var dyes = new byte[32 * 4];
+        var first = 15 * 32;
+        var second = 5 * 32;
+        BinaryPrimitives.WriteUInt32LittleEndian(dyes.AsSpan(15 * 4), 0x00C8000B);
+        BinaryPrimitives.WriteUInt32LittleEndian(dyes.AsSpan(5 * 4), 0x08C8000B);
+        foreach (var row in new[] { first, second })
+        {
+            material[row + 3] = (Half)4;
+            material.AsSpan(row + 4, 3).Fill(row == first ? (Half)0.0625f : BitConverter.UInt16BitsToHalf(0x37F4));
+        }
+        var stained = (Half[])material.Clone();
+        // Diffuse, shininess and specular after the game's metallic pink and ruby red dyes.
+        float[] pink = [0.4033203f, 0.1218262f, 0.1763916f, 2, 0.9604492f, 0.5610352f, 0.8066406f];
+        float[] ruby = [0.01488495f, 0, 0, 2, 0.9003906f, 0.04666138f, 0.03533936f];
+        for (var i = 0; i < pink.Length; ++i)
+        {
+            stained[first + i] = (Half)pink[i];
+            stained[second + i] = (Half)ruby[i];
+        }
+        var copied = new ArmorAppearance(6072, 1, 122, 123);
+        var edit = new DyeColor(0.5f, 1, 0) { Metallic = false, UseOriginalColor = useStainTint };
+        var armor = copied.WithDye(channel, edit);
+        var start = channel == 0 ? first : second;
+        var expected = (Half[])stained.Clone();
+        if (!useStainTint)
+        {
+            expected[start] = (Half)0.25f;
+            expected[start + 1] = (Half)1;
+            expected[start + 2] = (Half)0;
+        }
+        var expectedOriginal = (Half[])expected.Clone();
+        material.AsSpan(start + 3, 4).CopyTo(expected.AsSpan(start + 3));
+        var table = (Half[])stained.Clone();
+        Assert.True(NativeEquipmentColors.Transform(table, material, 8, 32, dyes, 4, armor, channel, legacyShader: true));
+        Assert.Equal(expected, table);
+        var original = copied.WithDye(channel, useStainTint ? null : edit with { Metallic = null });
+        var restored = (Half[])stained.Clone();
+        Assert.True(NativeEquipmentColors.Transform(restored, material, 8, 32, dyes, 4, original, channel, clear: true, legacyShader: true));
+        Assert.Equal(expectedOriginal, restored);
+    }
+
+    [Fact]
+    public void ModernFinishRestoresOnlyDyeableFieldsWhileTheOtherDyeStaysMetallic()
+    {
+        var material = Enumerable.Repeat((Half)0.25f, 64).ToArray();
+        var table = Enumerable.Repeat((Half)0.5f, 64).ToArray();
+        var profile = Enumerable.Repeat((Half)0.75f, 64).ToArray();
+        var dyes = new byte[8];
+        BinaryPrimitives.WriteUInt32LittleEndian(dyes, 0x23);
+        BinaryPrimitives.WriteUInt32LittleEndian(dyes.AsSpan(4), 0x08000023);
+        var armor = new ArmorAppearance(1, 1, 122, 123)
+        {
+            Color1 = new DyeColor(1, 0, 0) { Metallic = false },
+            Color2 = new DyeColor(0, 1, 0) { Metallic = true },
+        };
+        Assert.True(NativeEquipmentColors.Transform(table, material, 8, 2, dyes, 4, armor, metallicTable: profile));
+        Assert.Equal(new Half[] { (Half)1, (Half)0, (Half)0 }, table[..3]);
+        foreach (var index in new[] { 4, 5, 6, 16 })
+        {
+            Assert.Equal(material[index], table[index]);
+            Assert.Equal(profile[index + 32], table[index + 32]);
+        }
+        Assert.Equal((Half)0.5f, table[3]);
+        Assert.Equal((Half)0.5f, table[35]);
+    }
+
     private static readonly System.Numerics.Vector3 Blue = new(80f / 255, 82f / 255, 217f / 255);
     private static readonly System.Numerics.Vector3 Silver = new(167f / 255);
 
@@ -51,7 +126,7 @@ public class EquipmentColorTests
             var armor = new ArmorAppearance(6072, 1, 119, 119).WithDye(channel, color);
             var profile = NativeEquipmentColors.BlendMetallicTables(original, 8, 2, dyes, 4,
                 armor, [Silver, Blue], [silver, blue], Blue, Blue);
-            Assert.True(NativeEquipmentColors.Transform(table, 8, 2, dyes, 4, armor, channel, true, profile, true));
+            Assert.True(NativeEquipmentColors.Transform(table, original, 8, 2, dyes, 4, armor, channel, true, profile, true));
             for (var c = 0; c < 3; ++c)
             {
                 var selected = c == 0 ? Blue.X : c == 1 ? Blue.Y : Blue.Z;
@@ -83,7 +158,7 @@ public class EquipmentColorTests
             var profile = NativeEquipmentColors.BlendMetallicTables(original, 8, 1, dyes, 4,
                 armor, [Silver, Blue], [silver, blue], null, null);
             var result = (Half[])original.Clone();
-            NativeEquipmentColors.Transform(result, 8, 1, dyes, 4, armor, metallicTable: profile);
+            NativeEquipmentColors.Transform(result, original, 8, 1, dyes, 4, armor, metallicTable: profile);
             return result;
         }
         var midpoint = (Blue + Silver) / 2;
@@ -149,7 +224,7 @@ public class EquipmentColorTests
         {
             var table = (Half[])original.Clone();
             var color = new DyeColor(1, 1, 1) { Metallic = metallic, UseOriginalColor = true };
-            Assert.True(NativeEquipmentColors.Transform(table, 8, 32, dyes, 4,
+            Assert.True(NativeEquipmentColors.Transform(table, original, 8, 32, dyes, 4,
                 armor.WithDye(channel, color), channel, true, profile, legacyShader));
             Assert.Equal(metallic && legacy ? (Half)2 : original[3], table[3]);
             Assert.Equal(metallic && !legacy ? profile[11] : original[11], table[11]);
@@ -176,12 +251,12 @@ public class EquipmentColorTests
         var dye = new byte[4];
         BinaryPrimitives.WriteUInt32LittleEndian(dye, 1u | (1u << 27));
         var armor = new ArmorAppearance(1, 1, 0, 0) { Color1 = new(1, 0, 0), Color2 = new(0, 0, 1) };
-        Assert.False(NativeEquipmentColors.Transform(table, 8, 1, dye, 4, armor, 0, true));
+        Assert.False(NativeEquipmentColors.Transform(table, table, 8, 1, dye, 4, armor, 0, true));
         Assert.Equal(new Half[] { (Half)0, (Half)0, (Half)1 }, table[..3]);
-        Assert.False(NativeEquipmentColors.Transform(table, 8, 1, dye, 4,
+        Assert.False(NativeEquipmentColors.Transform(table, table, 8, 1, dye, 4,
             armor with { Color1 = null }, 0, true));
-        Assert.True(NativeEquipmentColors.Transform(table, 8, 1, dye, 4, armor, 1, true));
-        Assert.True(NativeEquipmentColors.Transform(table, 8, 1, dye, 4,
+        Assert.True(NativeEquipmentColors.Transform(table, table, 8, 1, dye, 4, armor, 1, true));
+        Assert.True(NativeEquipmentColors.Transform(table, table, 8, 1, dye, 4,
             armor with { Color2 = null }, 1, true));
     }
 
@@ -199,7 +274,7 @@ public class EquipmentColorTests
         foreach (var reportChannel in new[] { 0, 1 })
         {
             var table = (Half[])original.Clone();
-            Assert.Equal(reportChannel == 0, NativeEquipmentColors.Transform(table, 8, 4, dyes, 4,
+            Assert.Equal(reportChannel == 0, NativeEquipmentColors.Transform(table, original, 8, 4, dyes, 4,
                 armor, reportChannel, metallicTable: profile));
             Assert.Equal((Half)0.375f, table[4]);
             Assert.Equal((Half)0.375f, table[5]);
@@ -209,7 +284,7 @@ public class EquipmentColorTests
                 if (i is not (4 or 5 or 6 or 16)) Assert.Equal(original[i], table[i]);
         }
         var clear = (Half[])original.Clone();
-        Assert.True(NativeEquipmentColors.Transform(clear, 8, 4, dyes, 4, armor with { Color1 = null }, 0, true));
+        Assert.True(NativeEquipmentColors.Transform(clear, original, 8, 4, dyes, 4, armor with { Color1 = null }, 0, true));
         Assert.Equal(original, clear);
     }
 
@@ -245,7 +320,7 @@ public class EquipmentColorTests
         BinaryPrimitives.WriteUInt32LittleEndian(dyes.AsSpan(12), 1u | (2u << 27));
         var armor = new ArmorAppearance(51, 2, 0, 0)
         { Color1 = new(0, 0.5f, 1), Color2 = new(1, 0, 0.5f) };
-        Assert.True(NativeEquipmentColors.Transform(table, 8, 4, dyes, 4, armor));
+        Assert.True(NativeEquipmentColors.Transform(table, table, 8, 4, dyes, 4, armor));
         Assert.Equal(new Half[] { (Half)0, (Half)0.25f, (Half)1 }, table[..3]);
         Assert.Equal(new Half[] { (Half)1, (Half)0, (Half)0.25f }, table[32..35]);
         Assert.All(table[3..32].Concat(table[35..]), item => Assert.Equal((Half)0.75f, item));
@@ -256,9 +331,9 @@ public class EquipmentColorTests
     {
         var table = Enumerable.Repeat((Half)1, 16).ToArray();
         var armor = new ArmorAppearance(1, 1, 0, 0) { Color1 = new(0, 0, 0), Color2 = new(1, 0, 0) };
-        Assert.False(NativeEquipmentColors.Transform(table, 4, 1, [], 2, armor));
+        Assert.False(NativeEquipmentColors.Transform(table, table, 4, 1, [], 2, armor));
         Assert.All(table, value => Assert.Equal((Half)1, value));
-        Assert.True(NativeEquipmentColors.Transform(table, 4, 1, new byte[] { 1, 0 }, 2, armor));
+        Assert.True(NativeEquipmentColors.Transform(table, table, 4, 1, new byte[] { 1, 0 }, 2, armor));
         Assert.All(table[..3], value => Assert.Equal((Half)0, value));
         Assert.All(table[3..], value => Assert.Equal((Half)1, value));
     }

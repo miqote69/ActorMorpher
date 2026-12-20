@@ -370,4 +370,6 @@ public enum TextKey
     BulkEquipmentCopy,
     BulkEquipmentCopied,
     BulkEquipmentPasted,
+    DyeFinish,
+    RestoreUndyedColor,
 }

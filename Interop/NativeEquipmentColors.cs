@@ -138,7 +138,8 @@ internal sealed unsafe class NativeEquipmentColors : IDisposable
                 result = result with { Failed = true };
                 continue;
             }
-            var table = material->ColorTableSpan.ToArray();
+            ReadOnlySpan<Half> undyed = material->ColorTableSpan;
+            var table = undyed.ToArray();
             fixed (Half* data = table)
             {
                 if (material->StainTable is not null)
@@ -169,7 +170,7 @@ internal sealed unsafe class NativeEquipmentColors : IDisposable
                         armor.Stain1 == 0 ? null : StainColors[armor.Stain1],
                         armor.Stain2 == 0 ? null : StainColors[armor.Stain2]);
                 }
-                var changed = Transform(table, material->ColorTableWidth, material->ColorTableHeight,
+                var changed = Transform(table, undyed, material->ColorTableWidth, material->ColorTableHeight,
                     material->StainTableSpan, material->StainTableRowByteLength, armor, reportChannel, clear, metallicTable,
                     UsesLegacyShader(material, CharacterUtility.Instance()));
                 if (!changed && !clear)
@@ -264,7 +265,7 @@ internal sealed unsafe class NativeEquipmentColors : IDisposable
             weights[dye] /= total;
     }
 
-    internal static bool Transform(Span<Half> table, int width, int height,
+    internal static bool Transform(Span<Half> table, ReadOnlySpan<Half> undyed, int width, int height,
         ReadOnlySpan<byte> dyes, int dyeRowSize, ArmorAppearance armor, int? reportChannel = null, bool clear = false,
         ReadOnlySpan<Half> metallicTable = default, bool legacyShader = false)
     {
@@ -290,9 +291,17 @@ internal sealed unsafe class NativeEquipmentColors : IDisposable
             {
                 var profile = metallicTable.Slice(start, width * 4);
                 var target = table.Slice(start, width * 4);
-                ApplyMetallicProfile(target, profile, finishFlags, legacyShader);
+                ApplyDyeFields(target, profile, finishFlags, legacyShader);
                 changed |= report;
                 continue;
+            }
+            // Original keeps the native stain's finish. OFF keeps its tint (bit 0)
+            // but takes this channel's finish from the undyed equipment.
+            if (rgb.Metallic == false && finishFlags != 0)
+            {
+                ApplyDyeFields(table.Slice(start, width * 4), undyed.Slice(start, width * 4),
+                    finishFlags & ~1u, legacyShader);
+                changed |= report;
             }
             if ((bits & 1) != 0 && !rgb.UseOriginalColor)
             {
@@ -301,14 +310,11 @@ internal sealed unsafe class NativeEquipmentColors : IDisposable
                 table[start + 2] = (Half)(rgb.B * rgb.B);
                 changed |= report;
             }
-            // OFF uploads the rebuilt native finish, including when RGB was not edited.
-            if (rgb.Metallic == false && finishFlags != 0)
-                changed |= report;
         }
         return changed;
     }
 
-    private static void ApplyMetallicProfile(Span<Half> target, ReadOnlySpan<Half> profile, uint flags,
+    private static void ApplyDyeFields(Span<Half> target, ReadOnlySpan<Half> profile, uint flags,
         bool legacy)
     {
         for (var color = 0; color < 3; ++color)

@@ -1022,10 +1022,16 @@ public sealed partial class MainWindow : Window, IDisposable
         ImGui.SetNextItemWidth(250);
         var changed = ImGui.ColorPicker3($"##picker-{id}", ref rgb,
             ImGuiColorEditFlags.DisplayHex | ImGuiColorEditFlags.PickerHueBar);
-        if (changed) originalColor = false;
+        if (changed)
+        {
+            originalColor = false;
+            // A free color starts on the undyed finish unless metallic is enabled.
+            if (metallicMode == 0)
+                metallicMode = 1;
+        }
         ImGui.SetNextItemWidth(250);
         changed |= ImGui.Combo(T(TextKey.Metallic), ref metallicMode,
-            new[] { T(TextKey.MaterialOriginal), "OFF", "ON" }, 3);
+            new[] { T(TextKey.DyeFinish), T(TextKey.MaterialOriginal), "ON" }, 3);
         ImGui.TextWrapped(T(TextKey.MetallicHint));
         DyeColor? selectedColor = originalColor && metallicMode == 0 ? null
             : new DyeColor(rgb.X, rgb.Y, rgb.Z)
@@ -1038,9 +1044,11 @@ public sealed partial class MainWindow : Window, IDisposable
         }
         if (changed)
             SetEquipmentDye(slot, channel, selectedColor, false, actor);
-        if (ImGui.Button($"{T(TextKey.ClearFreeColor)}##{id}"))
+        var restoreDye = stainId != 0 && ImGui.Button($"{T(TextKey.ClearFreeColor)}##{id}");
+        var restoreUndyed = ImGui.Button($"{T(TextKey.RestoreUndyedColor)}##undyed-{id}");
+        if (restoreDye || restoreUndyed)
         {
-            if (SetEquipmentDye(slot, channel, null, false, actor) && actor is not null)
+            if (SetEquipmentDye(slot, channel, null, restoreUndyed, actor) && actor is not null)
                 ImGui.CloseCurrentPopup();
         }
         ImGui.TextWrapped(T(actor is null ? TextKey.FreeColorApplyHint : TextKey.ActorDyeApplyHint));
