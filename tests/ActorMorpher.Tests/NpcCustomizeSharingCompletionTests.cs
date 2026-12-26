@@ -52,7 +52,8 @@ public sealed class NpcCustomizeSharingCompletionTests
         fixture.Store.ShareNpcCustomize(fixture.SourceEntry, previous);
         fixture.Store.MarkSharedNpcEquipmentAttempted(fixture.TargetEntry);
         Set(fixture.Plugin, "pinnedAppearanceOperationActor", fixture.Target.LogicalKey);
-        Set(fixture.Plugin, "pinnedAppearanceOperationObservedState", fixture.Original);
+        Set(fixture.Plugin, "pinnedAppearanceOperationObservedState",
+            new Plugin.PinObservation<AppearanceData>(fixture.Original, null));
         var latest = old with { Customize = old.Customize.SetItem(3, 80) };
         Assert.True(CustomizeCopyData.TryCreate(latest, out var next));
         fixture.Store.ShareNpcCustomize(fixture.SourceEntry, next);
@@ -136,8 +137,8 @@ public sealed class NpcCustomizeSharingCompletionTests
             Set(Plugin, "equipmentCopyOperations", new Dictionary<Guid, (EquipmentCopyData, OutfitData?)>());
             Set(Plugin, "modelSearchOperations", new HashSet<Guid>());
             Set(Plugin, "customizeOperations", CustomizeOperations);
-            Set(Plugin, "failedPinnedAppearanceStates", new Dictionary<LogicalActorKey, AppearanceData>());
-            Set(Plugin, "failedPinnedOutfitReapplyStates", new Dictionary<LogicalActorKey, OutfitData>());
+            Set(Plugin, "failedPinnedAppearanceStates", new Dictionary<LogicalActorKey, Plugin.PinObservation<AppearanceData>>());
+            Set(Plugin, "failedPinnedOutfitReapplyStates", new Dictionary<LogicalActorKey, Plugin.PinObservation<OutfitData>>());
             var injector = Blank<NativeDrawObjectInjector>();
             Set(injector, "disposed", true);
             Set(Plugin, "drawObjectInjector", injector);

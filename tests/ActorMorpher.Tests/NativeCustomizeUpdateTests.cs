@@ -1,5 +1,10 @@
 using System;
 using System.Linq;
+using System.Numerics;
+using ActorMorpher.Actors;
+using Dalamud.Game.ClientState.Objects.Types;
+using Dalamud.Plugin.Services;
+using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 using System.Runtime.InteropServices;
 using ActorMorpher.Appearance;
 using ActorMorpher.Interop;
@@ -23,6 +28,61 @@ public sealed unsafe class NativeCustomizeUpdateTests
     private static byte receivedSkipEquipment;
     private static byte nativeResult;
     private static ConstantBuffer* replacementBuffer;
+
+    [Theory]
+    [InlineData("immediate")]
+    [InlineData("replaced-before-apply")]
+    [InlineData("loading")]
+    [InlineData("other-model")]
+    [InlineData("cancelled")]
+    [InlineData("male")]
+    public void BustExtensionWritesOnlyCurrentHumansThreeScaleComponentsOnce(string scenario)
+    {
+        GameObject owner = default;
+        Human human = default;
+        var model = (CharacterBase*)&human;
+        var table = stackalloc nint[51];
+        table[50] = (nint)(delegate* unmanaged<CharacterBase*, CharacterBase.ModelType>)&HumanModelType;
+        *(nint**)&human = table;
+        var ownerTable = stackalloc nint[25];
+        ownerTable[24] = (nint)(delegate* unmanaged<GameObject*, CharacterBase*>)&CurrentModel;
+        *(nint**)&owner = ownerTable;
+        owner.DrawObject = (DrawObject*)model;
+        var address = (nint)(&owner);
+        var obj = NativeOutfitMemoryTests.PasteStub.Create<IGameObject>(name => name switch
+        {
+            "get_Address" => address, "get_GameObjectId" => 123ul, "get_EntityId" => 456u,
+            _ => throw new InvalidOperationException(name),
+        });
+        var objects = NativeOutfitMemoryTests.PasteStub.Create<IObjectTable>(_ => obj);
+        var key = new ActorRepresentationKey(1, 123, 456, false, 30);
+        human.Customize.Sex = scenario == "male" ? (byte)0 : (byte)1;
+        var block = stackalloc byte[0x88];
+        new Span<byte>(block, 0x88).Fill(0x55);
+        if (scenario is "immediate" or "replaced-before-apply") human.PostBoneDeformer = block;
+        Human replacement = default;
+        if (scenario == "replaced-before-apply") owner.DrawObject = (DrawObject*)&replacement;
+        var desired = Desired(human.Customize.Data.ToArray()) with { ExtendedBust = -50 };
+        var scale = new Vector3(.84f, .6f, .632f);
+        var writer = new NativeBustScale(_ => scale);
+        writer.Apply(key, &owner, model, desired);
+        if (scenario == "immediate") Assert.Equal(scale, *(Vector3*)(block + 0x68));
+        if (scenario == "cancelled") writer.Apply(key, &owner, model, desired with { ExtendedBust = null });
+        if (scenario == "other-model") owner.DrawObject = null;
+        human.PostBoneDeformer = block;
+        writer.FinishLoading(objects, 30);
+        if (scenario is "immediate" or "loading")
+        {
+            Assert.Equal(scale, *(Vector3*)(block + 0x68));
+            new Span<byte>(block + 0x68, 12).Fill(0x55);
+        }
+        owner.DrawObject = (DrawObject*)model;
+        writer.FinishLoading(objects, 30);
+        Assert.All(new ReadOnlySpan<byte>(block, 0x88).ToArray(), b => Assert.Equal(0x55, b));
+    }
+
+    [UnmanagedCallersOnly]
+    private static CharacterBase* CurrentModel(GameObject* obj) => (CharacterBase*)obj->DrawObject;
 
     [Theory]
     [InlineData(3, 85)] // Height

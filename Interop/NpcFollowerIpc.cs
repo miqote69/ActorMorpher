@@ -25,20 +25,19 @@ internal sealed class NpcFollowerIpc(IDalamudPluginInterface pluginInterface, IF
 
     internal bool IsFrameworkThread => framework.IsInFrameworkUpdateThread;
 
-    internal (IReadOnlyList<ActorRoleAssignment> Roles, NpcFollowerIdentity? Follower) ReadForRegistry()
+    internal IReadOnlyList<ActorRoleAssignment> ReadForRegistry()
     {
         if (!IsFrameworkThread)
-            return ([], null);
+            return [];
         if (actorRoles.HasFunction)
         {
             try
             {
                 var actors = actorRoles.InvokeFunc();
                 if (actors.Length == 0)
-                    return ([], null);
+                    return [];
 
                 var roles = new List<ActorRoleAssignment>(actors.Length);
-                NpcFollowerIdentity? follower = null;
                 foreach (var actor in actors)
                 {
                     if (actor.Address == 0 || actor.SpawnId == Guid.Empty)
@@ -48,8 +47,7 @@ internal sealed class NpcFollowerIpc(IDalamudPluginInterface pluginInterface, IF
                     switch ((ActorRole)actor.Role)
                     {
                         case ActorRole.Editable when actor.AppearanceId != Guid.Empty:
-                            roles.Add(new(ActorRole.Editable, instance, actor.SpawnId, actor.DisplayName));
-                            follower = new(actor.AppearanceId, actor.SpawnId, actor.ObjectIndex, actor.GameObjectId, actor.Address);
+                            roles.Add(new(ActorRole.Editable, instance, actor.SpawnId, actor.DisplayName, actor.AppearanceId));
                             break;
                         case ActorRole.Support:
                         case ActorRole.Inactive:
@@ -57,17 +55,20 @@ internal sealed class NpcFollowerIpc(IDalamudPluginInterface pluginInterface, IF
                             break;
                     }
                 }
-                return (roles, follower);
+                return roles;
             }
             catch (IpcNotReadyError)
             {
                 // Follow the existing IPC if the roles endpoint is no longer registered.
             }
         }
-        return ([], ReadCurrent());
+        return ReadCurrent() is { } legacy
+            ? [new(ActorRole.Editable, new(legacy.ObjectIndex, legacy.GameObjectId, legacy.Address),
+                legacy.SpawnId, null, legacy.AppearanceId)]
+            : [];
     }
 
-    internal NpcFollowerIdentity? ReadCurrent()
+    private NpcFollowerIdentity? ReadCurrent()
     {
         if (!IsFrameworkThread || !currentFollower.HasFunction)
             return null;

@@ -41,8 +41,10 @@ public sealed class HumanCmpPreviewPaletteTests
             new byte[200000], tribe, sex, 0, 0, out _, out _));
     }
 
-    [Fact]
-    public void DemihumanPreviewUsesNpcCustomizeHairColors()
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(129, true)]
+    public void DemihumanPreviewUsesNpcCustomizeHairColors(byte highlights, bool enabled)
     {
         var data = new byte[18432 + 32 * 5120];
         var hairOffset = 18432 + 5120 + 1024 + 6 * 8;
@@ -58,7 +60,7 @@ public sealed class HumanCmpPreviewPaletteTests
         var customize = new byte[26];
         customize[1] = 1;
         customize[4] = 1;
-        customize[7] = 1;
+        customize[7] = highlights;
         customize[10] = 6;
         var appearance = AppearanceData.Create(
             2853,
@@ -74,7 +76,7 @@ public sealed class HumanCmpPreviewPaletteTests
         var context = ModelPreviewTextureContext.FromModel(model, data);
 
         Assert.Equal(new Vector4(5, 10, 30, 255) / 255.0f, context.HairColor);
-        Assert.Equal(new Vector4(20, 30, 50, 255) / 255.0f, context.HairHighlightColor);
+        Assert.Equal(enabled ? new Vector4(20, 30, 50, 255) / 255.0f : context.HairColor, context.HairHighlightColor);
         Assert.True(context.UseMaterialHairColor);
     }
 
@@ -137,11 +139,17 @@ public sealed class HumanCmpPreviewPaletteTests
             context.StainsForMaterial("chara/equipment/e0559/material/v0001/mt_c0101e0559_sho_a.mtrl"));
     }
 
-    [Fact]
-    public void ReadsEyeFacialFeatureAndFacePaintColorsFromSharedCmpPalettes()
+    [Theory]
+    [InlineData(130, 0, 128, 43, 2048)]
+    [InlineData(0, 130, 130, 171, 4096)]
+    [InlineData(130, 130, 2, 43, 2048)]
+    public void ReadsEyeFacialFeatureAndFacePaintColorsFromSharedCmpPalettes(
+        byte left, byte right, byte mouth, byte lipIndex, int lipTable)
     {
         var data = new byte[18432 + 32 * 5120];
         WriteRgba(data, 130 * 4, 10, 20, 30, 255);
+        WriteRgba(data, 0, 247, 247, 247, 255);
+        WriteRgba(data, lipTable + 43 * 4, 97, 40, 39, 153);
         WriteRgba(data, 3072 + 42 * 4, 40, 50, 60, 255);
         WriteRgba(data, 4608 + 7 * 4, 70, 80, 90, 255);
 
@@ -156,9 +164,11 @@ public sealed class HumanCmpPreviewPaletteTests
         customize[0] = 1;
         customize[1] = 1;
         customize[4] = 1;
-        customize[9] = 130;
+        customize[9] = right;
         customize[13] = 42;
-        customize[15] = 130;
+        customize[15] = left;
+        customize[19] = mouth;
+        customize[20] = lipIndex;
         customize[24] = 5;
         customize[25] = 0x87;
         var equipment = new ulong[10];
@@ -171,8 +181,10 @@ public sealed class HumanCmpPreviewPaletteTests
 
         var context = ModelPreviewTextureContext.FromModel(model, data);
 
-        Assert.Equal(eye, context.EyeColor);
-        Assert.Equal(eye, context.HeterochromiaColor);
+        var zero = new Vector4(247, 247, 247, 255) / 255f;
+        Assert.Equal(left == 0 ? zero : eye, context.EyeColor);
+        Assert.Equal(right == 0 ? zero : eye, context.HeterochromiaColor);
+        Assert.Equal(mouth == 2 ? Vector4.Zero : new Vector4(97, 40, 39, 153) / 255f, context.LipColor);
         Assert.Equal(feature, context.FacialFeatureColor);
         Assert.Equal(facePaint, context.FacePaintColor);
         Assert.Equal((byte)5, context.FacePaint);

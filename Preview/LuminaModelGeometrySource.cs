@@ -72,8 +72,10 @@ public sealed class LuminaModelGeometrySource
         byte facialFeatures)
         => modelCache.GetOrCreate((path, requestedVariant, humanTargetCode, facialFeatures),
             () => BuildCpuModel(path, requestedVariant, humanTargetCode, facialFeatures),
-            static model => model.VertexCount * 48 + model.IndexCount * 2
-                + model.Meshes.Sum(static mesh => 128L + mesh.MaterialPath.Length * 2L)
+            static model => model.VertexCount * System.Runtime.CompilerServices.Unsafe.SizeOf<ModelPreviewVertex>() + model.IndexCount * 2
+                + model.Meshes.Sum(static mesh => 128L + mesh.MaterialPath.Length * 2L
+                    + (mesh.Skin?.LongLength ?? 0) * 48L
+                    + (mesh.Bones?.Sum(static bone => 32L + bone.Length * 2L) ?? 0))
                 + model.Issues.Count * 32L);
 
     private ModelPreviewCpuModel? BuildCpuModel(
@@ -87,7 +89,8 @@ public sealed class LuminaModelGeometrySource
             data,
             path.Contains("/obj/face/", StringComparison.Ordinal) ? facialFeatures : null,
             imc.AttributeMask,
-            ResolveTailState(path, humanTargetCode));
+            ResolveTailState(path, humanTargetCode),
+            readHairFlow: path.Contains("/obj/hair/", StringComparison.Ordinal));
         IReadOnlyList<ModelPreviewSourceMesh> sources = parsed.Meshes.Select(mesh => mesh with
         {
             MaterialPath = ResolveMaterialPath(mesh.MaterialPath, imc.MaterialId, requestedVariant),
@@ -102,7 +105,7 @@ public sealed class LuminaModelGeometrySource
                     $"Human PBD does not contain a deformation path from c{modelCode:D4} to c{humanTargetCode:D4}.");
         }
         var cpuModel = meshBuilder.Build(sources);
-        return cpuModel with { LodCount = parsed.LodCount };
+        return cpuModel with { LodCount = parsed.LodCount, SourcePath = path };
     }
 
     private static bool TryGetHumanCode(string path, out ushort code)

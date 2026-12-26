@@ -31,6 +31,19 @@ public sealed record ActorSnapshot(
     internal long EquipmentLoadRevision { get; init; }
     internal bool MinionSwitchPending { get; init; }
 
+    private bool HasLocalWeaponSource { get; init; }
+    internal byte? LocalWeaponJob => ObjectKind == ObjectKind.Pc && (IsLocalPlayer || HasLocalWeaponSource) ? ClassJob : null;
+
+    internal ActorSnapshot WithLocalWeaponJob(ulong localGameObjectId, ulong localContentId, byte classJob)
+    {
+        // GPose and cutscene copies can have their own object ID and a zero ClassJob.
+        if (ObjectKind != ObjectKind.Pc || (!IsLocalPlayer
+            && !(localGameObjectId != 0 && LogicalKey.GameObjectId == localGameObjectId)
+            && !(LogicalKey.Continuity is { Source: 1, Id: not 0 } source && source.Id == localContentId)))
+            return this;
+        return IsLocalPlayer && ClassJob == classJob ? this : this with { HasLocalWeaponSource = true, ClassJob = classJob };
+    }
+
     public ActorSnapshot WithVisibleHumanCustomize(byte race, byte gender, byte bodyType)
         => this with { Race = race, Gender = gender, BodyType = bodyType };
 }

@@ -105,50 +105,83 @@ public sealed class HumanPbdDeformer
             return source;
         var vertices = new ModelPreviewSourceVertex[source.Vertices.Length];
         for (var index = 0; index < vertices.Length; ++index)
-        {
-            var vertex = source.Vertices[index];
-            vertices[index] = vertex with
-            {
-                Position = DeformPosition(vertex.Position, vertex.BoneWeights, vertex.BoneIndices, source.Bones, matrices),
-                Normal = null,
-            };
-        }
+            vertices[index] = DeformVertex(source.Vertices[index], source.Bones, matrices);
         return source with { Vertices = vertices };
     }
 
-    private static Vector4? DeformPosition(
-        Vector4? position,
-        Vector4? weights,
-        ModelPreviewBoneIndices? indices,
+    private static ModelPreviewSourceVertex DeformVertex(
+        ModelPreviewSourceVertex vertex,
         IReadOnlyList<string> bones,
         IReadOnlyDictionary<string, Transform> matrices)
     {
-        if (position is not { } source || weights is not { } boneWeights || indices is not { } boneIndices)
-            return position;
+        if (vertex.Position is not { } source)
+            return vertex;
 
+        var skin = vertex.Skin;
+        var flow = vertex.HairFlow;
         var original = new Vector3(source.X, source.Y, source.Z);
         var result = Vector3.Zero;
+        var direction = Vector3.Zero;
+        var linear = default(Matrix4x4);
         var totalWeight = 0.0f;
-        for (var influence = 0; influence < 4; ++influence)
+        for (var influence = 0; influence < skin.Count; ++influence)
         {
-            var weight = boneWeights[influence];
+            var weight = skin.Weight(influence);
             if (!float.IsFinite(weight) || weight <= 0)
                 continue;
-            var boneIndex = boneIndices[influence];
-            var transformed = boneIndex < bones.Count
-                && matrices.TryGetValue(bones[boneIndex], out var matrix)
-                    ? matrix.Apply(original)
-                    : original;
-            result += transformed * weight;
+            var boneIndex = skin.Indices[influence];
+            if (boneIndex < bones.Count && matrices.TryGetValue(bones[boneIndex], out var matrix))
+            {
+                result += matrix.Apply(original) * weight;
+                linear += matrix.LinearRows * weight;
+                if (flow != Vector3.Zero)
+                    direction += matrix.Apply(flow, 0) * weight;
+            }
+            else
+            {
+                result += original * weight;
+                linear += Matrix4x4.Identity * weight;
+                direction += flow * weight;
+            }
             totalWeight += weight;
         }
         if (totalWeight <= 0)
-            return position;
+            return vertex with { Normal = DeformNormal(vertex.Normal, Matrix4x4.Identity) };
         if (totalWeight < 1.0f)
+        {
             result += original * (1.0f - totalWeight);
+            linear += Matrix4x4.Identity * (1.0f - totalWeight);
+            direction += flow * (1.0f - totalWeight);
+        }
         else if (totalWeight > 1.0001f)
+        {
             result /= totalWeight;
-        return new Vector4(result, source.W);
+            linear *= 1.0f / totalWeight;
+            direction /= totalWeight;
+        }
+        return vertex with
+        {
+            Position = new Vector4(result, source.W),
+            HairFlow = direction,
+            Normal = DeformNormal(vertex.Normal, linear),
+        };
+    }
+
+    private static Vector3? DeformNormal(Vector3? normal, Matrix4x4 linear)
+    {
+        if (normal is not { } value || !IsValid(value) || !Matrix4x4.Invert(linear, out var inverse))
+            return null;
+
+        // PBD multiplies column vectors. TransformNormal multiplies a row vector,
+        // so using the inverse here already applies the inverse transpose.
+        var transformed = Vector3.TransformNormal(value, inverse);
+        return IsValid(transformed) ? Vector3.Normalize(transformed) : null;
+
+        static bool IsValid(Vector3 vector)
+        {
+            var lengthSquared = vector.LengthSquared();
+            return float.IsFinite(lengthSquared) && lengthSquared > 1e-20f;
+        }
     }
 
     private static IReadOnlyDictionary<string, Transform> ReadMatrices(byte[] data, int offset)
@@ -201,9 +234,15 @@ public sealed class HumanPbdDeformer
 
     private readonly record struct Transform(Vector4 X, Vector4 Y, Vector4 Z)
     {
-        public Vector3 Apply(Vector3 value)
+        public Matrix4x4 LinearRows => new(
+            X.X, X.Y, X.Z, 0,
+            Y.X, Y.Y, Y.Z, 0,
+            Z.X, Z.Y, Z.Z, 0,
+            0, 0, 0, 1);
+
+        public Vector3 Apply(Vector3 value, float w = 1)
         {
-            var homogeneous = new Vector4(value, 1.0f);
+            var homogeneous = new Vector4(value, w);
             return new Vector3(
                 Vector4.Dot(X, homogeneous),
                 Vector4.Dot(Y, homogeneous),

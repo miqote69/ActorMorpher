@@ -84,7 +84,7 @@ public sealed unsafe class ActorRegistry : IDisposable
 
     internal bool CanResolvePublished(ActorSnapshot snapshot)
         => snapshot.NpcFollower is not { } follower || !framework.IsInFrameworkUpdateThread
-            || continuity.ReadNpcFollower() == follower;
+            || continuity.ReadNpcFollower(follower.ObjectIndex, follower.GameObjectId, unchecked((nint)follower.Address)) == follower;
 
     internal AppearanceData? CaptureCurrentAppearance(ActorSnapshot expected)
         => CaptureCurrentAppearance(expected, false);
@@ -163,6 +163,9 @@ public sealed unsafe class ActorRegistry : IDisposable
                 {
                     ModelCharaId = managed.ModelCharaId,
                     CustomizeColors = managed.CustomizeColors,
+                    ExtendedHeight = managed.ExtendedHeight,
+                    ExtendedBust = managed.ExtendedBust,
+                    ModelScale = managed.ExtendedHeight.HasValue ? managed.ModelScale : raw.ModelScale,
                     HatVisible = raw.Category == ModelCategory.Human && !managed.UsesGameHeadSettings
                         ? managed.HatVisible : raw.HatVisible,
                     UsesGameHeadSettings = managed.UsesGameHeadSettings,
@@ -316,7 +319,7 @@ public sealed unsafe class ActorRegistry : IDisposable
             : (nint)(((Character*)localPlayer.Address)->ChildObject);
         var npcAttachments = NativeNpcAttachment.Read(objectTable);
         var minionOwners = NativeMinionOwner.Read(objectTable);
-        var (roles, follower) = continuity.ReadActorRoles();
+        var roles = continuity.ReadActorRoles();
         var snapshots = objectTable
             .Where(static obj => obj is not null
                 && obj.Address != nint.Zero
@@ -336,7 +339,7 @@ public sealed unsafe class ActorRegistry : IDisposable
                 }
 
                 var snapshot = CreateSnapshot(obj, territoryId, localPlayerId, localPlayerChildObjectAddress,
-                    follower, role?.DisplayName);
+                    role?.Follower, role?.DisplayName);
                 if (snapshot is { ObjectKind: ObjectKind.Companion }
                     && minionOwners.TryGetValue(obj.Address, out var ownerContentId))
                     snapshot = snapshot with { MinionOwnerContentId = ownerContentId };
@@ -650,6 +653,10 @@ public sealed unsafe class ActorRegistry : IDisposable
         {
             ModelCharaId = retained.ModelCharaId,
             CustomizeColors = retained.CustomizeColors,
+            // The rendered scale already contains the height correction. Never compound it on the next edit.
+            ExtendedHeight = retained.ExtendedHeight,
+            ExtendedBust = retained.ExtendedBust,
+            ModelScale = retained.ExtendedHeight.HasValue ? retained.ModelScale : current.ModelScale,
             HatVisible = current.Category == ModelCategory.Human && !retained.UsesGameHeadSettings
                 ? retained.HatVisible
                 : current.HatVisible,

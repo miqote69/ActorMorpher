@@ -92,6 +92,50 @@ public sealed class ModelPreviewAssetResolverTests
         Assert.Contains(report.Assets, asset => asset.Label == "Feet" && asset.IsPresent);
     }
 
+    [Theory]
+    [InlineData(1, 1, 1, 201, 201, 91)]
+    [InlineData(1, 1, 208, 201, 201, 208)]
+    [InlineData(2, 3, 1, 203, 101, 1)]
+    public void OnlyOldHyurUseTheAdultRigAndTheirOriginalAgedOrSpecialFace(
+        byte race, byte tribe, byte face, ushort target, int model, int expectedFace)
+    {
+        var customize = new byte[26];
+        customize[0] = race;
+        customize[1] = 1;
+        customize[2] = (byte)NpcAge.Old;
+        customize[4] = tribe;
+        customize[5] = face;
+        customize[6] = 2;
+        var equipment = new ulong[10];
+        equipment[(int)OutfitSlot.Body] = 0x00020003;
+        var entry = Entry(ModelCategory.Human, 1, 1, 1) with
+        {
+            HumanAppearance = new HumanAppearance(customize, equipment, 0, 0, false),
+            ModelAppearance = AppearanceData.Create(100, ModelCategory.Human, 100, AppearanceCompleteness.Complete, customize, equipment),
+        };
+        var present = new HashSet<string> { "chara/equipment/e0000/model/c0101e0000_sho.mdl" };
+        foreach (var code in new[] { "c0101", "c0201" })
+        {
+            foreach (var id in new[] { 1, 8, 91, 208 })
+                present.Add($"chara/human/{code}/obj/face/f{id:D4}/model/{code}f{id:D4}_fac.mdl");
+            present.Add($"chara/human/{code}/obj/hair/h0002/model/{code}h0002_hir.mdl");
+            present.Add($"chara/equipment/e0003/model/{code}e0003_top.mdl");
+            present.Add($"chara/human/{code}/skeleton/base/b0001/skl_{code}b0001.sklb");
+        }
+
+        var report = new ModelPreviewAssetResolver(present.Contains,
+            canDeform: (wearer, source) => wearer == target && (source == wearer || source == 101)).Resolve(entry);
+
+        Assert.Equal(target, report.HumanTargetCode);
+        Assert.Contains(report.Assets, a => a.IsPresent && a.Path == $"chara/human/c{model:D4}/obj/face/f{expectedFace:D4}/model/c{model:D4}f{expectedFace:D4}_fac.mdl");
+        Assert.Contains(report.Assets, a => a.IsPresent && a.Path == $"chara/human/c{model:D4}/obj/hair/h0002/model/c{model:D4}h0002_hir.mdl");
+        Assert.Contains(report.Assets, a => a.IsPresent && a.Path == $"chara/human/c{model:D4}/skeleton/base/b0001/skl_c{model:D4}b0001.sklb");
+        Assert.Contains(report.Assets, a => a.IsPresent && a.MaterialVariant == 2 && a.Path == $"chara/equipment/e0003/model/c{model:D4}e0003_top.mdl");
+        Assert.Contains(report.Assets, a => a.IsPresent && a.Path == "chara/equipment/e0000/model/c0101e0000_sho.mdl");
+        Assert.Equal<byte>(entry.ModelAppearance.Customize, customize);
+        Assert.Equal<ulong>(entry.ModelAppearance.Equipment, equipment);
+    }
+
     [Fact]
     public void YoungHumanUsesYoungFaceAndAdultBodyFallback()
     {
@@ -207,6 +251,42 @@ public sealed class ModelPreviewAssetResolverTests
         Assert.Contains(report.Assets, asset => asset.Label == "Face"
             && asset.Path == "chara/human/c1404/obj/face/f0002/model/c1404f0002_fac.mdl"
             && asset.IsPresent);
+    }
+
+    [Theory]
+    [InlineData(1, 2, 401, 1, 0, false, 401, 101)]
+    [InlineData(1, 2, 401, 4, 0, false, 401, 104)]
+    [InlineData(1, 2, 401, 1, 0, true, 401, 1)]
+    [InlineData(1, 2, 401, 101, 0, true, 401, 101)]
+    [InlineData(1, 2, 401, 1, 128, false, 201, 1)]
+    [InlineData(6, 12, 1401, 1, 0, false, 201, 1)]
+    public void NativeFaceOnlyFillsMissingOwnModelsBeforeSharedFaces(
+        byte race, byte tribe, int bodyCode, byte face, byte flags, bool ownBaseExists, int expectedCode, int expectedFace)
+    {
+        var customize = new byte[26];
+        customize[0] = race;
+        customize[1] = 1;
+        customize[2] = (byte)NpcAge.Normal;
+        customize[4] = tribe;
+        customize[5] = face;
+        customize[22] = flags;
+        var equipment = new ulong[10];
+        var entry = Entry(ModelCategory.Human, 1, 1, 1) with
+        {
+            HumanAppearance = new HumanAppearance(customize, equipment, 0, 0, false),
+            ModelAppearance = AppearanceData.Create(100, ModelCategory.Human, 100, AppearanceCompleteness.Complete, customize, equipment),
+        };
+        static string PathFor(int code, int id)
+            => $"chara/human/c{code:D4}/obj/face/f{id:D4}/model/c{code:D4}f{id:D4}_fac.mdl";
+        var baseId = face % 100;
+        var present = new HashSet<string> { PathFor(bodyCode, 100 + baseId), PathFor(201, baseId) };
+        if (ownBaseExists) present.Add(PathFor(bodyCode, baseId));
+
+        var report = new ModelPreviewAssetResolver(present.Contains).Resolve(entry);
+
+        Assert.Equal((ushort)bodyCode, report.HumanTargetCode);
+        Assert.Contains(report.Assets, asset => asset.Label == "Face" && asset.IsPresent
+            && asset.Path == PathFor(expectedCode, expectedFace));
     }
 
     [Fact]

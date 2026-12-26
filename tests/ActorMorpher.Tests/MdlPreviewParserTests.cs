@@ -54,6 +54,20 @@ public sealed class MdlPreviewParserTests
     }
 
     [Fact]
+    public void HairReadsPackedFlowSeparatelyFromSkinningAndOtherModels()
+    {
+        var data = CreateSkinnedTriangleMdl();
+        var parser = new MdlPreviewParser();
+        var mesh = Assert.Single(parser.Parse(data, readHairFlow: true).Meshes);
+        Assert.Equal(new Vector3(-1, 1, 128f / 255 * 2 - 1), mesh.Vertices[0].HairFlow);
+        Assert.Equal(Vector4.UnitX, mesh.Vertices[0].BoneWeights);
+        var cpu = Assert.Single(new ModelPreviewMeshBuilder().Build([mesh]).Meshes);
+        Assert.Equal(mesh.Vertices[0].HairFlow, cpu.Vertices[0].HairFlow);
+        Assert.Equal(Vector3.Zero, Assert.Single(parser.Parse(data).Meshes).Vertices[0].HairFlow);
+        Assert.Equal(Vector3.Zero, Assert.Single(parser.Parse(CreateTriangleMdl(), readHairFlow: true).Meshes).Vertices[0].HairFlow);
+    }
+
+    [Fact]
     public void FiltersFaceVariantSubmeshesByFacialFeatureBits()
     {
         var data = CreateFaceVariantMdl();
@@ -177,7 +191,7 @@ public sealed class MdlPreviewParserTests
         const int meshSize = 0x24;
         const int boneNameOffsetsSize = 4;
         const int boneTableSize = 8;
-        const int vertexSize = 3 * 20;
+        const int vertexSize = 3 * 24;
         const int indexSize = 3 * 2;
         const int vertexOffset = declarationOffset + declarationSize + stringHeaderSize + stringSize
             + modelHeaderSize + lodsSize + meshSize + boneNameOffsetsSize + boneTableSize;
@@ -200,7 +214,8 @@ public sealed class MdlPreviewParserTests
         WriteElement(writer, 0, 0, 2, 0);
         WriteElement(writer, 0, 12, 8, 1);
         WriteElement(writer, 0, 16, 5, 2);
-        for (var element = 3; element < 17; ++element)
+        WriteElement(writer, 0, 20, 8, 5);
+        for (var element = 4; element < 17; ++element)
         {
             writer.Byte(byte.MaxValue);
             writer.Skip(7);
@@ -242,7 +257,7 @@ public sealed class MdlPreviewParserTests
         writer.UInt16(0);
         writer.UInt32(0);
         writer.UInt32s(0, 0, 0);
-        writer.Byte(20);
+        writer.Byte(24);
         writer.Byte(0);
         writer.Byte(0);
         writer.Byte(1);
@@ -374,6 +389,7 @@ public sealed class MdlPreviewParserTests
         writer.Single(z);
         writer.Bytes([255, 0, 0, 0]);
         writer.Bytes([0, 0, 0, 0]);
+        writer.Bytes([0, 255, 128, 0]);
     }
 
     private sealed class SpanWriter(byte[] data)

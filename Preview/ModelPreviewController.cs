@@ -85,7 +85,7 @@ public sealed class ModelPreviewController : IModelPreviewBackend
         requestedModel = model;
         requestedKey = nextKey;
         generation++;
-        CancelBackend();
+        CancelBackend(replacing: model is not null && active && context.IsLoggedIn);
 
         diagnostics.Write(new DiagnosticLogEntry
         {
@@ -157,6 +157,7 @@ public sealed class ModelPreviewController : IModelPreviewBackend
             return;
         }
 
+        backend.Process();
         SyncBackendSnapshot();
     }
 
@@ -203,7 +204,6 @@ public sealed class ModelPreviewController : IModelPreviewBackend
 
     private void Schedule(DateTimeOffset now, string reason)
     {
-        CancelBackend();
         dispatchAfter = now + SelectionDebounce;
         Publish(ModelPreviewState.Loading, requestedModel?.ModelId,
             "Preparing the selected model preview...", reason);
@@ -252,12 +252,15 @@ public sealed class ModelPreviewController : IModelPreviewBackend
             Publish(ModelPreviewState.Suspended, requestedModel.ModelId, status, reason);
     }
 
-    private void CancelBackend()
+    private void CancelBackend(bool replacing = false)
     {
         dispatched = false;
         try
         {
-            backend.Select(null);
+            if (replacing)
+                backend.CancelForReplacement();
+            else
+                backend.Select(null);
         }
         catch (Exception exception)
         {

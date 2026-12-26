@@ -20,17 +20,23 @@ internal readonly record struct ActorObjectReference(ushort ObjectIndex, ulong G
 internal readonly record struct ActorInstance(ActorObjectReference Object, ulong Lifetime, uint EntityId);
 
 internal readonly record struct ActorRoleAssignment(
-    ActorRole Role, ActorObjectReference Object, Guid SpawnId, string? DisplayName)
+    ActorRole Role, ActorObjectReference Object, Guid SpawnId, string? DisplayName, Guid AppearanceId = default)
 {
+    internal NpcFollowerIdentity? Follower => Role == ActorRole.Editable && AppearanceId != Guid.Empty
+        ? new(AppearanceId, SpawnId, Object.ObjectIndex, Object.GameObjectId, Object.Address) : null;
+
     internal bool BlocksEditing => Role is ActorRole.Support or ActorRole.Inactive;
 
     internal static ActorRoleAssignment? FindMatch(IReadOnlyList<ActorRoleAssignment> assignments, IGameObject actor)
+        => FindMatch(assignments, checked((ushort)actor.ObjectIndex), actor.GameObjectId, actor.Address);
+
+    internal static ActorRoleAssignment? FindMatch(IReadOnlyList<ActorRoleAssignment> assignments,
+        ushort index, ulong gameObjectId, nint address)
     {
         for (var i = 0; i < assignments.Count; i++)
         {
             var assignment = assignments[i];
-            if (assignment.Object.ObjectIndex == actor.ObjectIndex && assignment.SpawnId != Guid.Empty
-                && assignment.Object.Matches(checked((ushort)actor.ObjectIndex), actor.GameObjectId, actor.Address))
+            if (assignment.SpawnId != Guid.Empty && assignment.Object.Matches(index, gameObjectId, address))
                 return assignment;
         }
         return null;

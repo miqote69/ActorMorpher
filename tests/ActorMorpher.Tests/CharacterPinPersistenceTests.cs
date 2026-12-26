@@ -13,6 +13,52 @@ namespace ActorMorpher.Tests;
 public sealed class CharacterPinPersistenceTests
 {
     [Fact]
+    public void IndividualSizeRangesFollowPlayerContentIdWhenAnObjectSlotChangesHands()
+    {
+        static ActorEntry Player(ulong id, ushort slot, uint territory)
+        {
+            var key = new LogicalActorKey(slot, slot, slot, 0, ObjectKind.Pc, territory)
+                { Continuity = new(ObjectKind.Pc, 1, id, 0, 0) };
+            var player = new ActorSnapshot(key, new(slot, slot, slot, false, territory),
+                "Player", ObjectKind.Pc, 0, 0, 1, 1, 1, 1, 90, false) { ContinuityKey = key.Continuity };
+            return new(key, player.Name, player.ObjectKind, false, [player]);
+        }
+
+        var config = new Configuration();
+        config.SetSizeRanges(101, Player(300, 5, 140), true, true);
+        config.SetSizeRanges(101, Player(300, 8, 141), true, false);
+        var loaded = JsonConvert.DeserializeObject<Configuration>(JsonConvert.SerializeObject(config))!;
+        Assert.Equal((true, false), loaded.GetSizeRanges(101, Player(300, 9, 142)));
+        Assert.Equal((false, false), loaded.GetSizeRanges(101, Player(400, 5, 140)));
+        Assert.Single(loaded.SizeRangesByCharacter[101]);
+    }
+
+    [Fact]
+    public void IndividualSizeRangesStayWithTheSelectedNpcAndLoginCharacterWithoutPins()
+    {
+        var config = JsonConvert.DeserializeObject<Configuration>(
+            """{"ExtendHeightRange":true,"ExtendBustRange":true}""")!;
+        var first = Npc(201);
+        var second = Npc(202);
+        Assert.Equal((false, false), config.GetSizeRanges(101, first));
+        config.SetSizeRanges(101, first, true, false);
+        Assert.Equal((false, false), config.GetSizeRanges(101, second));
+        config.SetSizeRanges(101, second, false, true);
+        Assert.Equal((false, false), config.GetSizeRanges(202, first));
+        config.SetSizeRanges(202, first, true, true);
+        var loaded = JsonConvert.DeserializeObject<Configuration>(JsonConvert.SerializeObject(config))!;
+        loaded.MigrateAndValidate(true);
+        Assert.Equal((true, false), loaded.GetSizeRanges(101, Npc(201, lifetime: 2)));
+        Assert.Equal((false, true), loaded.GetSizeRanges(101, second));
+        Assert.Equal((true, true), loaded.GetSizeRanges(202, first));
+        loaded.SetSizeRanges(101, first, false, false);
+        Assert.Equal((false, false), loaded.GetSizeRanges(101, first));
+        Assert.Equal((false, true), loaded.GetSizeRanges(101, second));
+        Assert.Equal((true, true), loaded.GetSizeRanges(202, first));
+        Assert.Empty(loaded.PinnedOutfitsByCharacter);
+    }
+
+    [Fact]
     public void BulkPinAfterClearingInAnotherAreaSavesThePreviousAreasOutfitAndGender()
     {
         ulong owner = 101;

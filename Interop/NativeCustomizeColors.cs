@@ -11,7 +11,7 @@ internal static unsafe class NativeCustomizeColors
 
     internal static ImmutableArray<CustomizeColorOverride> Capture(IObjectTable objects, ActorSnapshot actor)
     {
-        var model = Resolve(objects, actor);
+        var model = Resolve(objects, actor, out _);
         if (model is null) return [];
         var result = ImmutableArray.CreateBuilder<CustomizeColorOverride>();
         foreach (var index in Indices)
@@ -25,7 +25,7 @@ internal static unsafe class NativeCustomizeColors
 
     internal static bool TryApply(IObjectTable objects, ActorSnapshot actor,
         ImmutableArray<CustomizeColorOverride> colors)
-        => Apply(Resolve(objects, actor), colors);
+        => Apply(Resolve(objects, actor, out _), colors);
 
     internal static bool Apply(CharacterBase* model, ImmutableArray<CustomizeColorOverride> colors)
     {
@@ -45,13 +45,15 @@ internal static unsafe class NativeCustomizeColors
         return true;
     }
 
-    internal static CharacterBase* Resolve(IObjectTable objects, ActorSnapshot actor)
+    internal static CharacterBase* Resolve(IObjectTable objects, ActorSnapshot actor, out GameObject* gameObject)
     {
+        gameObject = null;
         var key = actor.RepresentationKey;
         var current = objects[key.ObjectIndex];
         if (current is null || current.Address == 0 || current.GameObjectId != key.GameObjectId
             || current.EntityId != key.EntityId) return null;
-        var model = ((GameObject*)current.Address)->GetCharacterBase();
+        gameObject = (GameObject*)current.Address;
+        var model = gameObject->GetCharacterBase();
         return model is not null && model->GetModelType() == CharacterBase.ModelType.Human ? model : null;
     }
 

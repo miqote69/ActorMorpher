@@ -1,3 +1,5 @@
+using ActorMorpher.Customization;
+
 namespace ActorMorpher.Preview;
 
 public sealed class ModelPreviewAssetResolver
@@ -57,6 +59,10 @@ public sealed class ModelPreviewAssetResolver
         if (family == 0)
             return Invalid(model);
         var bodyType = human.BodyType is (byte)NpcAge.Old or (byte)NpcAge.Young ? human.BodyType : (byte)NpcAge.Normal;
+        // Old Hyur use their adult rig and equipment, with the face computed from the original body.
+        var oldHyur = human.Race == 1 && bodyType == (byte)NpcAge.Old;
+        if (oldHyur)
+            bodyType = (byte)NpcAge.Normal;
         var specificCode = bodyType == (byte)NpcAge.Old
             ? human.Sex == 0 ? "c0103" : "c0203"
             : $"c{family:D2}{bodyType:D2}";
@@ -68,6 +74,7 @@ public sealed class ModelPreviewAssetResolver
             .Where(code => canDeform(targetCode, ushort.Parse(code.AsSpan(1))))
             .ToArray();
         var faceId = human.Customize[5];
+        var (faceCode, nativeFace) = CustomizeCatalog.FaceModel(human.Customize.AsSpan());
         var hairId = human.Customize[6];
         var assets = new List<ModelPreviewAsset>
         {
@@ -75,8 +82,8 @@ public sealed class ModelPreviewAssetResolver
             FirstPresent(
                 ModelPreviewAssetKind.Model,
                 "Face",
-                modelCodes.SelectMany(code => FaceIds(faceId).Select(id =>
-                    $"chara/human/{code}/obj/face/f{id:D4}/model/{code}f{id:D4}_fac.mdl")),
+                modelCodes.SelectMany(code => FaceIds(faceId, code == specificCode && faceCode == targetCode ? nativeFace : null, oldHyur)
+                    .Select(id => $"chara/human/{code}/obj/face/f{id:D4}/model/{code}f{id:D4}_fac.mdl")),
                 true,
                 1),
         };
@@ -177,12 +184,16 @@ public sealed class ModelPreviewAssetResolver
     private static IEnumerable<string> Codes(params string[] codes)
         => codes.Distinct(StringComparer.Ordinal);
 
-    private static IEnumerable<byte> FaceIds(byte faceId)
+    private static IEnumerable<int> FaceIds(byte faceId, int? nativeFace, bool preferNative)
     {
+        if (preferNative && nativeFace.HasValue)
+            yield return nativeFace.Value;
         yield return faceId;
         var normalized = (byte)(faceId % 100);
         if (faceId > 100 && normalized > 0)
             yield return normalized;
+        if (!preferNative && nativeFace.HasValue)
+            yield return nativeFace.Value;
     }
 
     private static IReadOnlyList<string> ModelCodes(

@@ -32,7 +32,8 @@ public sealed partial class Plugin
             message = "The selected actor's equipment is not available.";
             return false;
         }
-        var desired = data.ApplyTo(appearance);
+        current = ResolveWeaponActor(current);
+        var desired = data.ApplyTo(appearance).WithCapturedWeaponJob(current.LocalWeaponJob);
         OutfitData? original = null;
         if (appearancePersistence.Outfits.TryGet(current.LogicalKey, out var retainedOutfit))
             original = retainedOutfit.Original;
@@ -60,38 +61,41 @@ public sealed partial class Plugin
         if (actorResolver.TryResolve(actor, representation, out var current)
             && CanPublishAppearanceCompletion(succeeded, representation, current))
         {
-            var appearance = CreatePublishedAppearance(applied);
+            current = ResolveWeaponActor(current);
+            var appearance = CreatePublishedAppearance(applied).ForPublication(current.ClassJob);
             published = appearancePersistence.GetModel(actor) is null
                 || actorRegistry.RecordAppliedAppearance(actor, representation, appearance);
             if (published)
             {
-                RecordEquipmentCopy(appearancePersistence, current, request.Data, request.Original);
+                if (applied.CapturedWeaponJob.HasValue)
+                    current = current with { CurrentAppearance = appearance };
+                RecordEquipmentCopy(appearancePersistence, current, request.Data, request.Original, applied.CapturedWeaponJob);
                 drawObjectInjector.EnablePersistentAppearance(current);
             }
             if (published && !maintenance && !ShareNpcEquipment(current, request.Data)
                 && actorRegistry.TryGet(actor, out var entry))
-                pinnedOutfitStore.UpdateEquipment(entry, request.Data);
+                pinnedOutfitStore.UpdateEquipment(entry, request.Data, applied.CapturedWeaponJob, current.LocalWeaponJob);
         }
         EquipmentOperationCompleted?.Invoke(operationId, published);
         return true;
     }
 
     internal static void RecordEquipmentCopy(ActorAppearancePersistence persistence, ActorSnapshot actor,
-        EquipmentCopyData data, OutfitData? original)
+        EquipmentCopyData data, OutfitData? original, byte? capturedWeaponJob = null)
     {
         var outfit = data.Outfit;
         if (original is not null)
             persistence.Outfits.SetDesired(actor.LogicalKey, original, outfit);
         if (persistence.GetModel(actor.LogicalKey) is { } existingModel)
-            persistence.RecordModel(actor, data.ApplyTo(existingModel), modelSearchWeaponJob: null,
+            persistence.RecordModel(actor, data.ApplyTo(existingModel).WithCapturedWeaponJob(capturedWeaponJob), modelSearchWeaponJob: null,
                 equipmentEdited: true, weaponsEdited: data.IncludesWeapons);
         else
         {
             persistence.RecordOutfit(actor, outfit);
             if (data.IncludesWeapons && data.Mainhand is { } mainhand)
-                persistence.RecordWeapon(actor, false, mainhand, data.MainhandDyes);
+                persistence.RecordWeapon(actor, false, mainhand, data.MainhandDyes, capturedWeaponJob);
             if (data.IncludesWeapons && data.Offhand is { } offhand)
-                persistence.RecordWeapon(actor, true, offhand, data.OffhandDyes);
+                persistence.RecordWeapon(actor, true, offhand, data.OffhandDyes, capturedWeaponJob);
         }
         persistence.SetColorOutfit(actor.LogicalKey, outfit);
     }

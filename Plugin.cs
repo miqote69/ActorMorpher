@@ -8,7 +8,6 @@ using Dalamud.IoC;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Windowing;
-using Dalamud.Bindings.ImGui;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using Lumina.Excel.Sheets;
@@ -46,7 +45,7 @@ public sealed partial class Plugin : IDalamudPlugin
     private readonly HashSet<Guid> modelSearchOperations = new();
     private readonly GlamourPlateImportOperation plateImport = new();
     private readonly GlamourPlateCache plateCache;
-    private ulong PlateOwner => ClientState.IsLoggedIn ? PlayerState.ContentId : 0;
+    internal ulong PlateOwner => ClientState.IsLoggedIn ? PlayerState.ContentId : 0;
     public DateTimeOffset? PlateAcquiredAt => plateCache.Get(PlateOwner)?.AcquiredAt;
     private string? completedPlateImportMessage;
     private GlamourPlateSource.Observation? lastPlateObservation;
@@ -74,9 +73,8 @@ public sealed partial class Plugin : IDalamudPlugin
     private readonly HumanPreviewDataBuilder humanPreviewDataBuilder = new();
     private readonly ModelPreviewSupportResolver modelPreviewSupportResolver;
     private readonly ModelPreviewAssetResolver modelPreviewAssetResolver;
-    private readonly ModelPreviewGeometryInspector modelPreviewGeometryInspector;
     private readonly LuminaModelGeometrySource modelPreviewGeometrySource;
-    private readonly ModelPreviewTextureCache modelPreviewTextureCache;
+    private nint submittedPreview;
     private readonly ActorAppearancePersistence appearancePersistence;
     private readonly NativeActorContinuity actorContinuity;
     private readonly CommandRegistrationLease primaryCommandRegistration;
@@ -84,11 +82,12 @@ public sealed partial class Plugin : IDalamudPlugin
     private readonly BulkOutfitTargetResolver bulkOutfitTargetResolver = new();
     private readonly Dictionary<ClientLanguage, IReadOnlyList<ModelSearchEntry>> modelSearchCaches = new();
     private readonly Dictionary<ClientLanguage, IReadOnlyDictionary<(OutfitSlot Slot, uint ModelKey), EquipmentItemDisplay>> equipmentDisplayCaches = new();
+    private readonly Dictionary<ClientLanguage, Task<IReadOnlyDictionary<(OutfitSlot Slot, uint ModelKey), EquipmentItemDisplay>>?> modelEquipmentLoads = new();
     private readonly Dictionary<ClientLanguage, IReadOnlyDictionary<ulong, EquipmentItemDisplay>> weaponDisplayCaches = new();
     private readonly Dictionary<(ClientLanguage, int), EquipmentChoice[]> equipmentChoices = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<(ClientLanguage, uint, int), EquipmentChoice[]> weaponChoices = new();
     private readonly System.Collections.Concurrent.ConcurrentQueue<(ActorSnapshot Actor, EquipmentChoiceKey Choice,
-        int? DyeChannel, DyeColor? Color, bool ClearDye)> weaponSelections = new();
+        int? DyeChannel, DyeColor? Color, bool ClearDye, byte? CapturedWeaponJob)> weaponSelections = new();
     public uint CurrentWeaponJob => ObjectTable.LocalPlayer?.ClassJob.RowId ?? 0;
     public string WeaponSelectionStatus { get; private set; } = string.Empty;
     public LogicalActorKey? WeaponSelectionActor { get; private set; }
@@ -110,7 +109,6 @@ public sealed partial class Plugin : IDalamudPlugin
     private readonly Dictionary<LogicalActorKey, PinObservation<AppearanceData>> failedPinnedAppearanceStates = new();
     private readonly HashSet<LogicalActorKey> pendingActorRestoreRedraws = new();
     private string restoreStatus = string.Empty;
-    private ModelPreviewSelectionKey? previewTextureSelection;
     private (int Count, bool LoggedIn, ulong Owner)? lastPinObservation;
 
     public Configuration Configuration { get; }
@@ -168,10 +166,11 @@ public sealed partial class Plugin : IDalamudPlugin
         modelPreviewSupportResolver = new ModelPreviewSupportResolver(
             humanPreviewDataBuilder,
             ModelPreviewBackendCapabilities.SoftwarePreview);
-        modelPreviewGeometryInspector = new ModelPreviewGeometryInspector(modelPreviewGeometrySource.Load);
-        modelPreviewTextureCache = new ModelPreviewTextureCache(
-            TextureProvider,
-            new ModelPreviewTextureSource(DataManager));
+        var previewData = DataManager;
+        var textureSource = new ModelPreviewTextureSource(previewData);
+        byte[]? ReadPreviewFile(string path) => previewData.GetFile(path)?.Data;
+        var idle = new PreviewIdleSource(ReadPreviewFile);
+        var pose = new PreviewPose(ReadPreviewFile, idle.Load, idle.Parents);
         var minionModels = DataManager.GetExcelSheet<Lumina.Excel.Sheets.Companion>()
             .ToDictionary(static row => row.RowId, static row => row.Model.RowId);
         actorContinuity = new NativeActorContinuity(new NpcFollowerIpc(PluginInterface, Framework), minionModels);
@@ -181,7 +180,7 @@ public sealed partial class Plugin : IDalamudPlugin
             Framework,
             humanModelClassifier,
             diagnosticRouter,
-            appearancePersistence.GetRetainedAppearance,
+            actor => appearancePersistence.GetRetainedAppearance(ResolveWeaponActor(actor)),
             appearancePersistence,
             actorContinuity);
         actorIdentity = new ActorIdentityService(diagnosticRouter);
@@ -191,7 +190,14 @@ public sealed partial class Plugin : IDalamudPlugin
             modelPreviewGeometrySource.LoadCpuModel,
             modelPreviewGeometrySource.ShowsBackfaces,
             modelPreviewGeometrySource.IsBodySkin,
-            modelPreviewGeometrySource.IsLowerBodyEquipment);
+            modelPreviewGeometrySource.IsLowerBodyEquipment,
+            new ModelPreviewGeometryInspector(modelPreviewGeometrySource.Load),
+            GetModelPreviewGeometry,
+            PublishModelPreviewGeometry,
+            textureSource.CreateContext,
+            textureSource.Load,
+            diagnosticRouter,
+            pose.Apply);
         modelPreview = new ModelPreviewController(
             Framework,
             softwareModelPreviewBackend,
@@ -204,7 +210,9 @@ public sealed partial class Plugin : IDalamudPlugin
             ClientState,
             diagnosticRouter,
             appearancePersistence,
-            actorContinuity);
+            actorContinuity,
+            appearance => CustomizeCatalog.GetHeightScale(appearance),
+            appearance => CustomizeCatalog.GetBustScale(appearance));
         actorRegistry.ResolveCopyActor = drawObjectInjector.GetCopyActor;
         appearanceMemory = new NativeAppearanceMemory(
             ObjectTable,
@@ -239,7 +247,8 @@ public sealed partial class Plugin : IDalamudPlugin
             drawObjectInjector.ResolveActor, appearancePersistence, diagnosticRouter, DataManager);
         actorRegistry.GetColorOutfit = outfitMemory.GetColorOutfit;
         actorRegistry.GetRetainedOutfit = appearancePersistence.GetRetainedOutfit;
-        actorRegistry.GetWeaponDyes = appearancePersistence.GetWeaponDyes;
+        actorRegistry.GetWeaponDyes = (actor, offhand, rendered) =>
+            appearancePersistence.GetWeaponDyes(ResolveWeaponActor(actor), offhand, rendered);
         actorRegistry.GetEquipmentLoadRevision = drawObjectInjector.GetEquipmentLoadRevision;
         bulkOutfitService = new BulkOutfitService(
             Framework,
@@ -286,7 +295,8 @@ public sealed partial class Plugin : IDalamudPlugin
         windowSystem.RemoveAllWindows();
         mainWindow.Dispose();
         modelPreview.Dispose();
-        modelPreviewTextureCache.Dispose();
+        ReleaseSubmittedPreview();
+        DisposeModelEquipment();
         appearanceApplyService.OperationCompleted -= OnAppearanceOperationCompleted;
         bulkOutfitService.ActorOperationCompleted -= OnBulkOutfitActorOperationCompleted;
         bulkOutfitService.Dispose();
@@ -301,6 +311,7 @@ public sealed partial class Plugin : IDalamudPlugin
 
     private void DrawUi()
     {
+        ReleaseSubmittedPreview();
         windowSystem.Draw();
         // Draw outside the main WindowSystem window's temporary focus styling.
         mainWindow.DrawEquipmentPicker();
@@ -691,7 +702,7 @@ public sealed partial class Plugin : IDalamudPlugin
                 message = Localizer[TextKey.TargetActorUnavailable];
                 return false;
             }
-            weaponSelections.Enqueue((target, choice, null, null, false));
+            weaponSelections.Enqueue((target, choice, null, null, false, ResolveWeaponActor(target).LocalWeaponJob));
             WeaponSelectionActor = actor;
             message = WeaponSelectionStatus = Localizer[TextKey.WeaponSelectionQueued];
             return true;
@@ -778,6 +789,12 @@ public sealed partial class Plugin : IDalamudPlugin
         return cached;
     }
 
+    private static ActorSnapshot ResolveWeaponActor(ActorSnapshot actor)
+        => NativeDrawObjectInjector.ResolveWeaponActor(ObjectTable, actor);
+
+    internal static bool WeaponJobMatches(int slot, byte? capturedWeaponJob, byte currentJob)
+        => slot is not (11 or 12) || capturedWeaponJob is null || capturedWeaponJob == currentJob;
+
     private void ProcessWeaponSelections()
     {
         while (weaponSelections.TryDequeue(out var selection))
@@ -789,8 +806,18 @@ public sealed partial class Plugin : IDalamudPlugin
                 WeaponSelectionStatus = Localizer[TextKey.WeaponJobMismatch];
                 continue;
             }
-            if (!actorResolver.TryResolve(selection.Actor.LogicalKey, selection.Actor.RepresentationKey, out var current)
-                || actorRegistry.CaptureCurrentAppearance(current) is not { } appearance)
+            if (!actorResolver.TryResolve(selection.Actor.LogicalKey, selection.Actor.RepresentationKey, out var current))
+            {
+                WeaponSelectionStatus = Localizer[TextKey.TargetActorUnavailable];
+                continue;
+            }
+            current = ResolveWeaponActor(current);
+            if (!WeaponJobMatches(selection.Choice.Slot, selection.CapturedWeaponJob, current.ClassJob))
+            {
+                WeaponSelectionStatus = Localizer[TextKey.WeaponJobMismatch];
+                continue;
+            }
+            if (actorRegistry.CaptureCurrentAppearance(current) is not { } appearance)
             {
                 WeaponSelectionStatus = Localizer[TextKey.TargetActorUnavailable];
                 continue;
@@ -805,7 +832,10 @@ public sealed partial class Plugin : IDalamudPlugin
                 }
                 appearancePersistence.RecordOutfit(current, outfit);
                 drawObjectInjector.EnablePersistentAppearance(current);
-                if (appearancePersistence.GetModel(current.LogicalKey) is { } updatedModel)
+                var updatedModel = current.LocalWeaponJob.HasValue
+                    ? appearancePersistence.GetRetainedAppearance(current with { CurrentAppearance = appearance })
+                    : appearancePersistence.GetModel(current.LogicalKey);
+                if (updatedModel is not null)
                     actorRegistry.RecordAppliedAppearance(current.LogicalKey, current.RepresentationKey, updatedModel);
                 if (!ShareNpcEquipment(current, EquipmentCopyData.FromOutfit(outfit))
                     && actorRegistry.TryGet(current.LogicalKey, out var dyedActor))
@@ -838,12 +868,12 @@ public sealed partial class Plugin : IDalamudPlugin
                 WeaponSelectionStatus = Localizer[TextKey.TargetActorUnavailable];
                 continue;
             }
-            appearancePersistence.RecordWeapon(current, offhand, weapon, dyes);
+            appearancePersistence.RecordWeapon(current, offhand, weapon, dyes, selection.CapturedWeaponJob);
             if (appearancePersistence.GetModel(current.LogicalKey) is not null)
                 actorRegistry.RecordAppliedAppearance(current.LogicalKey, current.RepresentationKey, updated);
             drawObjectInjector.EnablePersistentAppearance(current);
             if (!ShareNpcEquipment(current) && actorRegistry.TryGet(current.LogicalKey, out var entry))
-                pinnedOutfitStore.UpdateSelectedWeapon(entry, offhand, weapon, dyes);
+                pinnedOutfitStore.UpdateSelectedWeapon(entry, offhand, weapon, dyes, current.LocalWeaponJob);
             WeaponSelectionStatus = Localizer[selection.DyeChannel is null ? TextKey.WeaponSelectionApplied
                 : colorResult.Applied ? TextKey.DyeApplied : TextKey.DyeSavedUnconfirmed];
         }
@@ -868,7 +898,8 @@ public sealed partial class Plugin : IDalamudPlugin
             message = Localizer[TextKey.TargetActorUnavailable];
             return false;
         }
-        weaponSelections.Enqueue((target, new(slot, 0, 0), channel, color, clearDye));
+        var weaponJob = slot is 11 or 12 ? ResolveWeaponActor(target).LocalWeaponJob : null;
+        weaponSelections.Enqueue((target, new(slot, 0, 0), channel, color, clearDye, weaponJob));
         WeaponSelectionActor = actor;
         WeaponSelectionStatus = message = Localizer[TextKey.DyeChangeQueued];
         return true;
@@ -1086,11 +1117,66 @@ public sealed partial class Plugin : IDalamudPlugin
 
     private IReadOnlyDictionary<(OutfitSlot Slot, uint ModelKey), EquipmentItemDisplay> GetEquipmentDisplays(ClientLanguage language)
     {
-        if (equipmentDisplayCaches.TryGetValue(language, out var cache))
-            return cache;
+        if (!equipmentDisplayCaches.TryGetValue(language, out var cache))
+            equipmentDisplayCaches[language] = cache = BuildEquipmentDisplays(DataManager, language);
+        return cache;
+    }
 
+    internal void ClearModelEquipmentFailure(ClientLanguage language)
+    {
+        if (!modelEquipmentLoads.TryGetValue(language, out var load))
+            return;
+        if (load is not null)
+        {
+            if (!load.IsFaulted && !load.IsCanceled)
+                return;
+            // A failure may have completed since the details pane was last drawn.
+            FinishModelEquipment(language);
+        }
+        modelEquipmentLoads.Remove(language);
+    }
+
+    internal bool? PrepareModelEquipment(ClientLanguage language)
+    {
+        if (modelEquipmentLoads.TryGetValue(language, out var load) && load is { IsCompleted: true })
+            FinishModelEquipment(language);
+        if (equipmentDisplayCaches.ContainsKey(language))
+            return true;
+        if (modelEquipmentLoads.TryGetValue(language, out load))
+            return load is null ? false : null;
+
+        var dataManager = DataManager;
+        modelEquipmentLoads.Add(language, Task.Run(() => BuildEquipmentDisplays(dataManager, language)));
+        return null;
+    }
+
+    private void FinishModelEquipment(ClientLanguage language)
+    {
+        var load = modelEquipmentLoads[language]!;
+        try
+        {
+            equipmentDisplayCaches.TryAdd(language, load.GetAwaiter().GetResult());
+            modelEquipmentLoads.Remove(language);
+        }
+        catch (Exception exception)
+        {
+            modelEquipmentLoads[language] = null;
+            Log.Error(exception, "Failed to load model equipment names.");
+        }
+    }
+
+    private void DisposeModelEquipment()
+    {
+        foreach (var (language, load) in modelEquipmentLoads.ToArray())
+            if (load is not null)
+                FinishModelEquipment(language);
+    }
+
+    private static IReadOnlyDictionary<(OutfitSlot Slot, uint ModelKey), EquipmentItemDisplay> BuildEquipmentDisplays(
+        IDataManager dataManager, ClientLanguage language)
+    {
         var candidates = new List<((OutfitSlot Slot, uint ModelKey) Key, string Name, uint IconId)>();
-        foreach (var item in DataManager.GetExcelSheet<Item>(language))
+        foreach (var item in dataManager.GetExcelSheet<Item>(language))
         {
             if (item.Name.IsEmpty
                 || item.ModelMain == 0
@@ -1102,15 +1188,13 @@ public sealed partial class Plugin : IDalamudPlugin
             candidates.AddRange(slots.Select(slot => ((slot, modelKey), item.Name.ToString(), (uint)item.Icon)));
         }
 
-        cache = candidates
+        return candidates
             .GroupBy(static candidate => candidate.Key)
             .ToDictionary(
                 static group => group.Key,
                 group => new EquipmentItemDisplay(
                     string.Join(" / ", group.Select(static item => item.Name).Distinct(GameTextComparison.GetComparer(language))),
                     group.Select(static item => item.IconId).FirstOrDefault(static icon => icon != 0)));
-        equipmentDisplayCaches[language] = cache;
-        return cache;
     }
 
     public EquipmentItemDisplay? GetWeaponDisplay(ulong weapon)
@@ -1194,7 +1278,8 @@ public sealed partial class Plugin : IDalamudPlugin
         operationId = Guid.Empty;
         restoreStatus = string.Empty;
         if (!TryGetCurrentTarget(out var snapshot, out message)
-            || !appearanceApplyService.TryApply(snapshot, model.ModelAppearance, out operationId, out message))
+            || !appearanceApplyService.TryApply(snapshot,
+                model.ModelAppearance.WithCapturedWeaponJob(ResolveWeaponActor(snapshot).LocalWeaponJob), out operationId, out message))
             return false;
         modelSearchOperations.Add(operationId);
         return true;
@@ -1223,7 +1308,10 @@ public sealed partial class Plugin : IDalamudPlugin
     public bool TryApplyModel(LogicalActorKey actor, ModelSearchEntry model, out Guid operationId, out string message)
     {
         restoreStatus = string.Empty;
-        if (!appearanceApplyService.TryApply(actor, model.ModelAppearance, out operationId, out message))
+        var desired = actor.ObjectKind == ObjectKind.Pc && actorRegistry.TryGet(actor, out var target)
+            ? model.ModelAppearance.WithCapturedWeaponJob(ResolveWeaponActor(target.Current).LocalWeaponJob)
+            : model.ModelAppearance;
+        if (!appearanceApplyService.TryApply(actor, desired, out operationId, out message))
             return false;
         modelSearchOperations.Add(operationId);
         return true;
@@ -1436,7 +1524,9 @@ public sealed partial class Plugin : IDalamudPlugin
         var appearance = actorRegistry.CaptureCurrentAppearance(current);
         if (appearance is not null)
         {
+            current = ResolveWeaponActor(current);
             appearancePersistence.RecordPinAppearance(current, appearance);
+            appearance = appearance.WithCapturedWeaponJob(current.LocalWeaponJob);
             drawObjectInjector.EnablePersistentAppearance(current);
             failedPinnedOutfitReapplyStates.Remove(actor.Key);
             failedPinnedAppearanceStates.Remove(actor.Key);
@@ -1457,21 +1547,32 @@ public sealed partial class Plugin : IDalamudPlugin
     public bool? AppearanceSucceeded => appearanceApplyService.LastSucceeded;
     public Guid? AppearanceOperationId => appearanceApplyService.LastOperationId;
     public ModelPreviewSnapshot ModelPreview => modelPreview.Snapshot;
-    public SoftwareModelPreviewView? SoftwareModelPreview => softwareModelPreviewBackend.GetView();
-    public void SelectPreviewModel(ModelSearchEntry? model)
+    internal nint RenderModelPreview(int width, int height)
     {
-        var next = ModelPreviewSelectionKey.From(model);
-        if (previewTextureSelection != next)
+        var texture = softwareModelPreviewBackend.Render(PluginInterface.UiBuilder.DeviceHandle, width, height);
+        // ImGui consumes the draw list after DrawUi returns. Selection changes can clear
+        // the renderer in the meantime, so retain its SRV until the next UI frame.
+        if (texture != 0)
         {
-            previewTextureSelection = next;
-            modelPreviewTextureCache.Select(model);
+            System.Runtime.InteropServices.Marshal.AddRef(texture);
+            submittedPreview = texture;
         }
-        modelPreview.Select(model);
+        return texture;
     }
-    public ImTextureID GetModelPreviewTextureHandle(string materialPath)
-        => modelPreviewTextureCache.GetHandle(materialPath);
+
+    private void ReleaseSubmittedPreview()
+    {
+        if (submittedPreview == 0)
+            return;
+        System.Runtime.InteropServices.Marshal.Release(submittedPreview);
+        submittedPreview = 0;
+    }
+
+    public void SelectPreviewModel(ModelSearchEntry? model) => modelPreview.Select(model);
     public void SetModelPreviewActive(bool active) => modelPreview.SetActive(active);
     public void ResetModelPreviewCamera() => modelPreview.ResetCamera();
+    public bool CanFocusModelPreviewFace => softwareModelPreviewBackend.GetView()?.Scene.FaceBounds != null;
+    public void FocusModelPreviewFace() => softwareModelPreviewBackend.FocusFace();
     public void OrbitModelPreview(float deltaX, float deltaY) => softwareModelPreviewBackend.Orbit(deltaX, deltaY);
     public void ZoomModelPreview(float wheelDelta) => softwareModelPreviewBackend.AdjustZoom(wheelDelta);
     public ModelPreviewAssetReport GetModelPreviewAssets(ModelSearchEntry model)
@@ -1496,13 +1597,12 @@ public sealed partial class Plugin : IDalamudPlugin
         return support;
     }
 
-    public ModelPreviewGeometryReport GetModelPreviewGeometry(ModelSearchEntry model)
+    public ModelPreviewGeometryReport? GetModelPreviewGeometry(ModelSearchEntry model)
+        => previewGeometryCaches.GetValueOrDefault(PreviewCacheKey(model));
+
+    private void PublishModelPreviewGeometry(ModelSearchEntry model, ModelPreviewGeometryReport report)
     {
-        var key = PreviewCacheKey(model);
-        if (previewGeometryCaches.TryGetValue(key, out var report))
-            return report;
-        report = modelPreviewGeometryInspector.Inspect(GetModelPreviewAssets(model));
-        previewGeometryCaches.Add(key, report);
+        previewGeometryCaches.Add(PreviewCacheKey(model), report);
         diagnosticRouter.Write(new DiagnosticLogEntry
         {
             EventId = DiagnosticEventIds.PreviewGeometryInspected,
@@ -1529,7 +1629,6 @@ public sealed partial class Plugin : IDalamudPlugin
                 ["autoFrameDistance"] = report.AutoFrame?.Distance,
             },
         });
-        return report;
     }
 
     private static (uint RowId, ModelCategory Category, ModelSource Source, uint SourceId) PreviewCacheKey(ModelSearchEntry model)
@@ -1562,9 +1661,8 @@ public sealed partial class Plugin : IDalamudPlugin
             if (actorResolver.TryResolve(actor, representation, out var current)
                 && CanPublishAppearanceCompletion(succeeded, representation, current))
             {
-                var weaponJob = modelSearchApply && current.IsLocalPlayer
-                    ? (byte?)(ObjectTable.LocalPlayer?.ClassJob.RowId ?? current.ClassJob)
-                    : null;
+                current = ResolveWeaponActor(current);
+                var weaponJob = modelSearchApply ? applied.CapturedWeaponJob : null;
                 var appearance = CreatePublishedAppearance(appearancePersistence.ResolveCustomizeEquipment(current, applied));
                 if (PublishAppliedAppearance(current, appearance, customizeEdit, weaponJob)
                     && modelSearchApply)
@@ -1649,6 +1747,7 @@ public sealed partial class Plugin : IDalamudPlugin
         if (succeeded && desired is not null
             && bulkOutfitService.TryResolveOperationActor(actor, out var current))
         {
+            current = ResolveWeaponActor(current);
             appearancePersistence.RecordOutfit(current, desired);
             drawObjectInjector.EnablePersistentAppearance(current);
             if (appearancePersistence.GetRetainedAppearance(current) is { } updated)
@@ -1714,6 +1813,7 @@ public sealed partial class Plugin : IDalamudPlugin
             SaveConfiguration("CharacterPinMigration");
         ObservePinState("Framework");
         ProcessPendingCustomizeEdits();
+        drawObjectInjector.BustScale.FinishLoading(ObjectTable, ClientState.TerritoryType);
         ProcessWeaponSelections();
         UpdateGlamourPlateCache();
         ProcessGlamourPlateImport();
@@ -1792,6 +1892,9 @@ public sealed partial class Plugin : IDalamudPlugin
                     ? storedOutfit : null;
                 pinnedAppearance = ComposeSharedNpcAppearance(rendered, pinnedAppearance, individualOutfit,
                     shareEquipment ? sharedEquipment : null, shareCustomize ? sharedCustomize : null);
+                representation = ResolveWeaponActor(representation);
+                if (representation.LocalWeaponJob is { } job)
+                    pinnedAppearance = pinnedAppearance.ForWeaponJob(job);
                 if ((shareEquipment || shareCustomize) && !pinnedOutfitStore.WasSharedNpcChangeAttempted(actor))
                 {
                     // A completion for an older request must not block this new edit.
@@ -1811,12 +1914,13 @@ public sealed partial class Plugin : IDalamudPlugin
                     }
                     rendered = applied;
                 }
-                if (PinnedOutfitStore.AppearanceEquals(rendered, pinnedAppearance))
+                var comparison = PinnedOutfitStore.ForPinComparison(rendered, pinnedAppearance);
+                if (PinnedOutfitStore.AppearanceEquals(rendered, comparison))
                 {
                     pinnedOutfitStore.MarkSharedNpcEquipmentAttempted(actor);
                     continue;
                 }
-                if (!PinnedOutfitStore.CanMaintainWithOutfit(rendered, pinnedAppearance)
+                if (!PinnedOutfitStore.CanMaintainWithOutfit(rendered, comparison)
                     || EquipmentDisplayFormatting.CreateHumanOutfit(rendered) is not { } renderedOutfit
                     || !(shareEquipment ? AssignSharedOutfit(sharedEquipment, out desired)
                         : pinnedOutfitStore.TryGet(actor, out desired)))

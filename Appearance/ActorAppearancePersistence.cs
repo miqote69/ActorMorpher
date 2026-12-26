@@ -20,14 +20,24 @@ public sealed class ActorAppearancePersistence
         AppearanceData? AppearanceBeforeClearingSharedPins = null, bool IsSupportActor = false);
 
     private sealed record RetainedModel(AppearanceData Appearance, byte? MainhandJob, byte? OffhandJob,
-        bool IsLocalModelSearch = false)
-    {
-        internal bool AllowsWeapon(bool offhand, byte job)
-            => (offhand ? OffhandJob : MainhandJob) is not { } weaponJob || weaponJob == job;
-    }
+        bool IsLocalModelSearch = false);
 
     private readonly record struct WeaponOverride(ulong? Mainhand, ulong? Offhand,
-        WeaponDyes MainhandDyes, WeaponDyes OffhandDyes);
+        WeaponDyes MainhandDyes, WeaponDyes OffhandDyes, byte? MainhandJob, byte? OffhandJob);
+
+    private static bool AllowsWeapon(CharacterState state, ActorSnapshot actor, bool offhand)
+    {
+        byte? job;
+        if (state.Models.TryGetValue(actor.LogicalKey, out var model))
+            job = offhand ? model.OffhandJob : model.MainhandJob;
+        else
+        {
+            var selected = state.Weapons.GetValueOrDefault(actor.LogicalKey);
+            job = offhand ? selected.OffhandJob : selected.MainhandJob;
+        }
+        return job is null || job == actor.ClassJob;
+    }
+
     public ActorAppearancePersistence(Func<ulong>? getOwner = null)
         : this(getOwner, null) { }
 
@@ -129,17 +139,21 @@ public sealed class ActorAppearancePersistence
             if (pin.AppliesTo(actor.ClassJob))
                 pinWeaponJob = pin.ClassJob;
         }
-        if (appearance.PinnedWeaponScope is not null || appearance.UsesRetainedPlayerEquipment)
-            appearance = appearance with { PinnedWeaponScope = null, UsesRetainedPlayerEquipment = false };
-        RememberModifiedActor(state, actor with { CurrentAppearance = appearance });
-        state.Weapons.Remove(actor.LogicalKey);
         var weaponJob = modelSearchWeaponJob ?? (isLocalModelSearch ? null : pinWeaponJob);
-        // Armor-only paste composes the prior weapons. A fresh capture of the
-        // current appearance can contain newly equipped weapons.
+        // Completion receives the original request. Its weapons belong to the
+        // capture job, even when the next job is already visible in the registry.
         var freshPlayerCapture = !isLocalModelSearch && !equipmentEdited && pin is null;
-        if (previous?.MainhandJob is not null && (weaponsEdited || freshPlayerCapture))
-            weaponJob = actor.ClassJob;
-        state.Models[actor.LogicalKey] = RetainModel(previous, appearance, weaponJob, isLocalModelSearch, equipmentEdited);
+        if (weaponsEdited || freshPlayerCapture)
+            weaponJob = appearance.CapturedWeaponJob ?? actor.LocalWeaponJob
+                ?? (previous?.MainhandJob is not null ? actor.ClassJob : null);
+        appearance = appearance.WithoutWeaponRequest();
+        state.Weapons.Remove(actor.LogicalKey);
+        var retained = RetainModel(previous, appearance, weaponJob, isLocalModelSearch, equipmentEdited);
+        state.Models[actor.LogicalKey] = retained;
+        var visible = actor.LocalWeaponJob.HasValue
+            ? ForCurrentWeaponJob(actor with { CurrentAppearance = null }, retained.Appearance).WithoutWeaponRequest()
+            : appearance;
+        RememberModifiedActor(state, actor with { CurrentAppearance = visible });
         if (EquipmentDisplayFormatting.CreateHumanOutfit(appearance) is { } outfit)
             state.ColorOutfits[actor.LogicalKey] = outfit;
         else
@@ -154,7 +168,7 @@ public sealed class ActorAppearancePersistence
         if (weaponJob is { } job)
             return new(isLocalModelSearch ? appearance with { UsesGameHeadSettings = false } : appearance,
                 job, job, isLocalModelSearch);
-        if (previous?.MainhandJob is null)
+        if (previous?.MainhandJob is null && previous?.OffhandJob is null)
             return new(appearance, null, null);
 
         // The previous model still owns the weapons when the operation carries its equipment forward.
@@ -185,7 +199,8 @@ public sealed class ActorAppearancePersistence
 
     internal CustomizeEditState CreateCustomizeDraft(ActorSnapshot actor, AppearanceData rendered)
         => new(actor, rendered.Customize, rendered.CustomizeColors,
-            GetState(getOwner()).OriginalCustomize.GetValueOrDefault((actor.LogicalKey, actor.RepresentationKey)));
+            GetState(getOwner()).OriginalCustomize.GetValueOrDefault((actor.LogicalKey, actor.RepresentationKey)),
+            rendered.ExtendedHeight, rendered.ExtendedBust);
 
     internal void RememberOriginalCustomize(CustomizeEditState draft)
         => GetState(getOwner()).OriginalCustomize.TryAdd((draft.Actor, draft.Representation), draft.GetOriginal());
@@ -222,7 +237,7 @@ public sealed class ActorAppearancePersistence
             || GetState(getOwner()).Models.GetValueOrDefault(actor.LogicalKey) is not { IsLocalModelSearch: true } model)
             return desired;
 
-        var equipment = ForCurrentWeaponJob(actor, model.Appearance);
+        var equipment = ForCurrentWeaponJob(actor with { CurrentAppearance = null }, model.Appearance);
         return desired with
         {
             Mainhand = equipment.Mainhand,
@@ -243,10 +258,12 @@ public sealed class ActorAppearancePersistence
 
     internal bool HasWeaponOverride(LogicalActorKey actor) => GetState(getOwner()).Weapons.ContainsKey(actor);
 
-    internal void RecordWeapon(ActorSnapshot actor, bool offhand, ulong weapon, WeaponDyes? dyes = null)
+    internal void RecordWeapon(ActorSnapshot actor, bool offhand, ulong weapon, WeaponDyes? dyes = null,
+        byte? capturedWeaponJob = null)
     {
         var state = GetState(getOwner());
         RememberModifiedActor(state, actor);
+        var job = capturedWeaponJob ?? actor.LocalWeaponJob;
         if (state.Models.TryGetValue(actor.LogicalKey, out var model))
         {
             var appearance = model.Appearance;
@@ -254,19 +271,19 @@ public sealed class ActorAppearancePersistence
                 ? model with
                 {
                     Appearance = appearance with { Offhand = weapon, OffhandDyes = dyes ?? appearance.OffhandDyes },
-                    OffhandJob = model.OffhandJob is null ? null : actor.ClassJob,
+                    OffhandJob = job ?? (model.OffhandJob is null ? null : actor.ClassJob),
                 }
                 : model with
                 {
                     Appearance = appearance with { Mainhand = weapon, MainhandDyes = dyes ?? appearance.MainhandDyes },
-                    MainhandJob = model.MainhandJob is null ? null : actor.ClassJob,
+                    MainhandJob = job ?? (model.MainhandJob is null ? null : actor.ClassJob),
                 };
             return;
         }
         var current = state.Weapons.GetValueOrDefault(actor.LogicalKey);
         state.Weapons[actor.LogicalKey] = offhand
-            ? current with { Offhand = weapon, OffhandDyes = dyes ?? current.OffhandDyes }
-            : current with { Mainhand = weapon, MainhandDyes = dyes ?? current.MainhandDyes };
+            ? current with { Offhand = weapon, OffhandDyes = dyes ?? current.OffhandDyes, OffhandJob = job }
+            : current with { Mainhand = weapon, MainhandDyes = dyes ?? current.MainhandDyes, MainhandJob = job };
     }
 
     internal WeaponDyes GetWeaponDyes(LogicalActorKey actor, bool offhand, ulong? rendered)
@@ -295,24 +312,45 @@ public sealed class ActorAppearancePersistence
         var dyes = GetWeaponDyes(actor.LogicalKey, offhand, rendered);
         if (dyes == default)
             return default;
+        var state = GetState(getOwner());
         if (getWeaponPinScope?.Invoke(actor) is { } scope)
-            return scope.AppliesTo(actor.ClassJob) ? dyes : default;
-        var model = GetState(getOwner()).Models.GetValueOrDefault(actor.LogicalKey);
-        return model?.AllowsWeapon(offhand, actor.ClassJob) == false ? default : dyes;
+        {
+            if (!scope.AppliesTo(actor.ClassJob))
+                return default;
+            // Preserve the pin's precedence for other players. A drawing copy
+            // can lose its local flag while the original edit still belongs to us.
+            if (actor.LocalWeaponJob is null && state.ModifiedActors.TryGetValue(actor.LogicalKey, out var edited)
+                && edited.Entry.Current.LocalWeaponJob is null)
+                return dyes;
+        }
+        return AllowsWeapon(state, actor, offhand) ? dyes : default;
+    }
+
+    internal WeaponDyes GetDrawWeaponDyes(ActorSnapshot actor, bool offhand, ulong? rendered)
+    {
+        if (actor.LocalWeaponJob is not { } job || AllowsWeapon(GetState(getOwner()), actor, offhand))
+            return GetWeaponDyes(actor, offhand, rendered);
+
+        // The other job owns the retained hand. Only the draw can use the
+        // current pin's color here; registry comparisons still need the observed state.
+        if (getWeaponPinScope?.Invoke(actor) is not { } pin || !pin.AppliesTo(job))
+            return default;
+        var model = (offhand ? pin.Weapons.Offhand : pin.Weapons.Mainhand) & WeaponSelection.ModelMask;
+        if (model is null or 0 || model != (rendered & WeaponSelection.ModelMask))
+            return default;
+        return offhand ? pin.Weapons.OffhandDyes : pin.Weapons.MainhandDyes;
     }
 
     public AppearanceData? GetRetainedAppearance(ActorSnapshot snapshot)
-        => GetModel(snapshot.LogicalKey) is { } model ? ForCurrentWeaponJob(snapshot, model) : null;
+        => GetModel(snapshot.LogicalKey) is { } model ? ForCurrentWeaponJob(snapshot, model).WithoutWeaponRequest() : null;
 
     private AppearanceData ForCurrentWeaponJob(ActorSnapshot actor, AppearanceData appearance)
     {
         if (getWeaponPinScope?.Invoke(actor) is { } scope)
             return (appearance with { PinnedWeaponScope = scope }).ForWeaponJob(actor.ClassJob, actor.CurrentAppearance);
-        if (!GetState(getOwner()).Models.TryGetValue(actor.LogicalKey, out var model))
-            return appearance;
-
-        var useMainhand = model.AllowsWeapon(false, actor.ClassJob);
-        var useOffhand = model.AllowsWeapon(true, actor.ClassJob);
+        var state = GetState(getOwner());
+        var useMainhand = AllowsWeapon(state, actor, false);
+        var useOffhand = AllowsWeapon(state, actor, true);
         return useMainhand && useOffhand ? appearance : appearance with
         {
             Mainhand = useMainhand ? appearance.Mainhand : actor.CurrentAppearance?.Mainhand,
@@ -410,7 +448,9 @@ public sealed class ActorAppearancePersistence
 
     private AppearanceData? ComposeRetainedPinAppearance(ulong owner, CharacterState state, ActorSnapshot actor)
     {
-        if (GetRetainedAppearance(actor) is { } model)
+        // An absent actor has no live weapons to substitute for another job.
+        var absent = actor.LocalWeaponJob.HasValue ? actor with { CurrentAppearance = null } : actor;
+        if (GetRetainedAppearance(absent) is { } model)
             return model;
         var appearance = actor.CurrentAppearance;
         if (appearance is null)
@@ -425,7 +465,7 @@ public sealed class ActorAppearancePersistence
                 MainhandDyes = weapons.Mainhand is null ? appearance.MainhandDyes : weapons.MainhandDyes,
                 OffhandDyes = weapons.Offhand is null ? appearance.OffhandDyes : weapons.OffhandDyes,
             };
-        return appearance;
+        return actor.LocalWeaponJob.HasValue ? ForCurrentWeaponJob(absent, appearance).WithoutWeaponRequest() : appearance;
     }
 
     public void Restore(LogicalActorKey actor) => Restore(actor, null);

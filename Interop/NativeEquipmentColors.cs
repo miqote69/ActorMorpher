@@ -107,7 +107,7 @@ internal sealed unsafe class NativeEquipmentColors : IDisposable
                 var actor = resolve(obj.Address);
                 var snapshot = NativeDrawObjectInjector.DescribeWeaponActor(objects, actor, obj.Address,
                     actor.TerritoryId);
-                var dyes = persistence.GetWeaponDyes(snapshot, hand == 1, packed);
+                var dyes = persistence.GetDrawWeaponDyes(snapshot, hand == 1, packed);
                 ApplySlot(model, slot, dyes.AsArmor(packed), false);
                 return;
             }

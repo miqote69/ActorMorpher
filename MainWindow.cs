@@ -10,7 +10,6 @@ namespace ActorMorpher;
 public sealed partial class MainWindow : Window, IDisposable
 {
     private readonly Plugin plugin;
-    private readonly SoftwareModelPreviewProjector previewProjector = new();
     private IReadOnlyList<ModelSearchEntry>? filteredModelSource;
     private ModelSearchEntry[] filteredModels = [];
     private (Dalamud.Game.ClientLanguage Language, int Category, string Name, string Id,
@@ -118,7 +117,6 @@ public sealed partial class MainWindow : Window, IDisposable
     {
         plugin.CustomizeOperationCompleted -= OnCustomizeOperationCompleted;
         plugin.EquipmentOperationCompleted -= OnEquipmentOperationCompleted;
-        previewProjector.Clear();
         plugin.SetModelPreviewActive(false);
     }
 
@@ -141,7 +139,8 @@ public sealed partial class MainWindow : Window, IDisposable
             if (ImGui.BeginTabItem($"{T(TextKey.ModelSearch)}###model-search"))
             {
                 modelSearchVisible = true;
-                if (ImGui.BeginChild("##model-search-tab-content", Vector2.Zero, false))
+                if (ImGui.BeginChild("##model-search-tab-content", Vector2.Zero, false,
+                    ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
                     DrawModelSearchTab();
                 ImGui.EndChild();
                 ImGui.EndTabItem();
@@ -182,8 +181,6 @@ public sealed partial class MainWindow : Window, IDisposable
             ImGui.EndTabBar();
         }
         var previewActive = modelSearchVisible && plugin.Configuration.Enable3DPreview;
-        if (!previewActive)
-            previewProjector.Clear();
         plugin.SetModelPreviewActive(previewActive);
         DrawSelectedActorMarker();
     }
@@ -1105,18 +1102,9 @@ public sealed partial class MainWindow : Window, IDisposable
         var pinStart = UiTimestamp();
         DrawActorPinActions();
         AddUiTiming(1, pinStart);
-        var filterStart = UiTimestamp();
-        var visibleActors = plugin.GetVisibleActors();
-        var pinnedActors = plugin.GetPinnedActorKeysForDisplay(visibleActors);
-        foreach (var actor in visibleActors)
-            actorPinnedForDraw[actor.Key] = pinnedActors.Contains(actor.Key);
-        var actors = visibleActors.Where(MatchesActorFilter).ToArray();
-        if (selectedActorKey is { } selectedKey && !plugin.TryResolveActor(selectedKey, out _))
-            selectedActorKey = null;
-        AddUiTiming(2, filterStart);
-        DrawActors(actors, visibleActors.FirstOrDefault(static actor => actor.IsLocalPlayer)?.Current.Position);
+        var actorCount = DrawActors();
         AddUiTiming(0, uiStart);
-        ReportUiTiming(actors.Length);
+        ReportUiTiming(actorCount);
     }
 
     private void DrawActorPinActions()
@@ -1168,17 +1156,23 @@ public sealed partial class MainWindow : Window, IDisposable
         DrawModels(filteredModels);
     }
 
-    private void DrawActors(IReadOnlyList<ActorEntry> actors, Vector3? localPlayerPosition)
+    private int DrawActors()
     {
         var listStart = UiTimestamp();
-        if (ImGui.BeginTable("##actor-results", 2, ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.Resizable, Vector2.Zero))
+        var tableVisible = ImGui.BeginTable("##actor-results", 2, ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.Resizable, Vector2.Zero);
+        var countPosition = Vector2.Zero;
+        var countSize = Vector2.Zero;
+        if (tableVisible)
         {
             ImGui.TableSetupColumn(T(TextKey.Actors), ImGuiTableColumnFlags.WidthFixed, 280.0f);
             ImGui.TableSetupColumn(T(TextKey.Details), ImGuiTableColumnFlags.WidthStretch);
             ImGui.TableNextRow();
             ImGui.TableNextColumn();
 
-            ImGui.TextUnformatted(T(TextKey.VisibleActors, actors.Count));
+            // Reserve the heading here, then draw the count from this frame's filter results.
+            countPosition = ImGui.GetCursorScreenPos();
+            countSize = new Vector2(Math.Max(0, ImGui.GetContentRegionAvail().X), ImGui.GetTextLineHeight());
+            ImGui.Dummy(countSize);
             ImGui.SetNextItemWidth(-1);
             ImGui.InputTextWithHint("##actor-filter", T(TextKey.FilterByName), ref actorFilter, 128);
             ImGui.SetNextItemWidth(-1);
@@ -1196,6 +1190,35 @@ public sealed partial class MainWindow : Window, IDisposable
             ImGui.SetNextItemWidth(-1);
             var sortNames = new[] { T(TextKey.ActorSortDefault), T(TextKey.ActorSortNearest) };
             ImGui.Combo("##actor-sort", ref selectedActorSort, sortNames, sortNames.Length);
+        }
+        AddUiTiming(3, listStart);
+
+        var filterStart = UiTimestamp();
+        var visibleActors = plugin.GetVisibleActors();
+        var pinnedActors = plugin.GetPinnedActorKeysForDisplay(visibleActors);
+        Vector3? localPlayerPosition = null;
+        foreach (var actor in visibleActors)
+        {
+            actorPinnedForDraw[actor.Key] = pinnedActors.Contains(actor.Key);
+            if (actor.IsLocalPlayer)
+                localPlayerPosition ??= actor.Current.Position;
+        }
+        IReadOnlyList<ActorEntry> actors = FilterActors(visibleActors, actorFilter, selectedActorType,
+            selectedActorOutfitState, selectedActorRace, selectedActorGender,
+            string.IsNullOrWhiteSpace(actorFilter) ? default : plugin.GameLanguage,
+            IsActorPinnedForDraw, IsActorModifiedForDraw, ResolveActorForFilter);
+        if (selectedActorKey is { } selectedKey && !plugin.TryResolveActor(selectedKey, out _))
+            selectedActorKey = null;
+        AddUiTiming(2, filterStart);
+
+        if (tableVisible)
+        {
+            listStart = UiTimestamp();
+            var draw = ImGui.GetWindowDrawList();
+            draw.PushClipRect(countPosition, countPosition + countSize, true);
+            draw.AddText(countPosition, ImGui.GetColorU32(ImGuiCol.Text), T(TextKey.VisibleActors, actors.Count));
+            draw.PopClipRect();
+
             if (selectedActorSort == 1 && localPlayerPosition is { } origin)
                 actors = ActorRegistry.OrderByDistanceForDisplay(actors, origin);
 
@@ -1244,6 +1267,7 @@ public sealed partial class MainWindow : Window, IDisposable
             AddUiTiming(4, detailsStart);
             ImGui.EndTable();
         }
+        return actors.Count;
     }
 
     private void DrawActorDetails()
@@ -1282,7 +1306,7 @@ public sealed partial class MainWindow : Window, IDisposable
             switch (actorDetailTab)
             {
                 case 0:
-                    DrawCustomizeEditor(current);
+                    DrawCustomizeEditor(actor, current);
                     break;
                 case 1:
                     DrawEquipmentCopyActions(current);
@@ -1309,7 +1333,7 @@ public sealed partial class MainWindow : Window, IDisposable
         {
             ImGui.TableSetupColumn(T(TextKey.Field), ImGuiTableColumnFlags.WidthFixed, 150.0f);
             ImGui.TableSetupColumn(T(TextKey.Value), ImGuiTableColumnFlags.WidthStretch);
-            DrawDetailRow(T(TextKey.ActorType), actor.Kind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc ? T(TextKey.Players) : T(TextKey.Npcs));
+            DrawDetailRow(T(TextKey.ActorType), T(IsPlayerActor(actor) ? TextKey.Players : TextKey.Npcs));
             DrawDetailRow(T(TextKey.ObjectKind), actor.Kind.ToString());
             DrawDetailRow(T(TextKey.Representation), actor.Representations.Count.ToString());
             DrawDetailRow(T(TextKey.ObjectIndex), current.RepresentationKey.ObjectIndex.ToString());
@@ -1447,6 +1471,7 @@ public sealed partial class MainWindow : Window, IDisposable
                         if (ImGui.Selectable($"{model.Name}##model-{model.RowId}-{model.Source}-{model.SourceId}", selected))
                         {
                             selectedModel = model;
+                            plugin.ClearModelEquipmentFailure(plugin.GameLanguage);
                             var previewAssets = plugin.GetModelPreviewAssets(model);
                             var previewSupport = plugin.GetModelPreviewSupport(model);
                             plugin.Diagnostics.Log.Write(new DiagnosticLogEntry
@@ -1529,7 +1554,6 @@ public sealed partial class MainWindow : Window, IDisposable
         {
             if (selectedModel is not { } model)
             {
-                previewProjector.Clear();
                 plugin.SelectPreviewModel(null);
                 ImGui.TextDisabled(T(TextKey.SelectCharacter));
                 ImGui.EndChild();
@@ -1577,14 +1601,20 @@ public sealed partial class MainWindow : Window, IDisposable
             if (plugin.Configuration.Enable3DPreview)
             {
                 DrawPreviewAssetReport(plugin.GetModelPreviewAssets(model));
-                DrawPreviewGeometryReport(plugin.GetModelPreviewGeometry(model));
+                if (plugin.GetModelPreviewGeometry(model) is { } geometry)
+                    DrawPreviewGeometryReport(geometry);
             }
 
             if (model.Category == ModelCategory.Human)
             {
                 ImGui.Spacing();
                 ImGui.TextUnformatted(T(TextKey.Equipment));
-                DrawOutfitDisplay("model-equipment", plugin.GetHumanOutfit(model));
+                var outfit = plugin.GetHumanOutfit(model);
+                var ready = outfit is null ? true : plugin.PrepareModelEquipment(plugin.GameLanguage);
+                if (ready == true)
+                    DrawOutfitDisplay("model-equipment", outfit);
+                else
+                    ImGui.TextDisabled(ready is null ? "…" : T(TextKey.Unavailable));
             }
 
             if (awaitingApplyTerminal
@@ -1663,18 +1693,19 @@ public sealed partial class MainWindow : Window, IDisposable
     {
         var available = ImGui.GetContentRegionAvail();
         var size = Math.Clamp(Math.Min(available.X, 320.0f), 240.0f, 512.0f);
-        if (ImGui.BeginChild("##model-preview", new Vector2(size, size), true))
+        if (ImGui.BeginChild("##model-preview", new Vector2(size, size), true,
+            ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoScrollWithMouse))
         {
             var preview = plugin.ModelPreview;
             ImGui.TextDisabled(T(TextKey.Preview3D));
             ImGui.Spacing();
-            if (preview.State == ModelPreviewState.Ready && plugin.SoftwareModelPreview is { } softwarePreview)
-                DrawSoftwareModelPreview(softwarePreview);
+            var position = ImGui.GetCursorScreenPos();
+            var canvas = ImGui.GetContentRegionAvail();
+            var canvasSize = new Vector2(Math.Max(1.0f, canvas.X), Math.Max(1.0f, canvas.Y));
+            if (preview.State == ModelPreviewState.Ready)
+                DrawModelPreviewCanvas(position, canvasSize);
             else
-            {
-                previewProjector.Clear();
                 ImGui.TextWrapped(GetPreviewStatus(preview));
-            }
         }
         ImGui.EndChild();
         var canReset = plugin.ModelPreview.State == ModelPreviewState.Ready;
@@ -1683,6 +1714,14 @@ public sealed partial class MainWindow : Window, IDisposable
         if (ImGui.Button(T(TextKey.ResetCamera)))
             plugin.ResetModelPreviewCamera();
         if (!canReset)
+            ImGui.EndDisabled();
+        ImGui.SameLine();
+        var canFocus = canReset && plugin.CanFocusModelPreviewFace;
+        if (!canFocus)
+            ImGui.BeginDisabled();
+        if (ImGui.Button(T(TextKey.FacePreview)))
+            plugin.FocusModelPreviewFace();
+        if (!canFocus)
             ImGui.EndDisabled();
         ImGui.Spacing();
     }
@@ -1701,61 +1740,19 @@ public sealed partial class MainWindow : Window, IDisposable
             _ => preview.Status,
         };
 
-    private void DrawSoftwareModelPreview(SoftwareModelPreviewView view)
+    private void DrawModelPreviewCanvas(Vector2 position, Vector2 canvasSize)
     {
-        var position = ImGui.GetCursorScreenPos();
-        var available = ImGui.GetContentRegionAvail();
-        var canvasSize = new Vector2(Math.Max(1.0f, available.X), Math.Max(1.0f, available.Y));
         ImGui.InvisibleButton("##software-preview-canvas", canvasSize, ImGuiButtonFlags.MouseButtonLeft);
-        if (ImGui.IsItemActive() && ImGui.IsMouseDragging(ImGuiMouseButton.Left))
+        if (ImGui.IsItemActive() && !ImGui.IsItemActivated() && ImGui.IsMouseDown(ImGuiMouseButton.Left))
         {
             var delta = ImGui.GetIO().MouseDelta;
-            plugin.OrbitModelPreview(delta.X, delta.Y);
-            view = plugin.SoftwareModelPreview ?? view;
-        }
-        if (ImGui.IsItemHovered() && ImGui.GetIO().MouseWheel != 0)
-        {
-            plugin.ZoomModelPreview(ImGui.GetIO().MouseWheel);
-            view = plugin.SoftwareModelPreview ?? view;
+            if (delta != Vector2.Zero)
+                plugin.OrbitModelPreview(delta.X, delta.Y);
         }
 
-        var drawList = ImGui.GetWindowDrawList();
-        var maximum = position + canvasSize;
-        drawList.PushClipRect(position, maximum, true);
-        drawList.AddRectFilled(position, maximum, ImGui.GetColorU32(new Vector4(0.055f, 0.065f, 0.075f, 1.0f)));
-        ImTextureID activeTexture = default;
-        foreach (var triangle in previewProjector.GetProjection(view, position, canvasSize))
-        {
-            var texture = plugin.GetModelPreviewTextureHandle(triangle.MaterialPath);
-            if (texture == default)
-            {
-                if (activeTexture != default)
-                {
-                    drawList.PopTextureID();
-                    activeTexture = default;
-                }
-                drawList.AddTriangleFilled(
-                    triangle.First,
-                    triangle.Second,
-                    triangle.Third,
-                    ImGui.GetColorU32(triangle.Color));
-                continue;
-            }
-            if (activeTexture != texture)
-            {
-                if (activeTexture != default)
-                    drawList.PopTextureID();
-                drawList.PushTextureID(texture);
-                activeTexture = texture;
-            }
-            drawList.PrimReserve(3, 3);
-            drawList.PrimVtx(triangle.First, triangle.FirstUv, ImGui.GetColorU32(triangle.FirstTextureTint));
-            drawList.PrimVtx(triangle.Second, triangle.SecondUv, ImGui.GetColorU32(triangle.SecondTextureTint));
-            drawList.PrimVtx(triangle.Third, triangle.ThirdUv, ImGui.GetColorU32(triangle.ThirdTextureTint));
-        }
-        if (activeTexture != default)
-            drawList.PopTextureID();
-        drawList.PopClipRect();
+        var texture = plugin.RenderModelPreview((int)canvasSize.X, (int)canvasSize.Y);
+        if (texture != 0)
+            ImGui.GetWindowDrawList().AddImage(new ImTextureID(texture), position, position + canvasSize);
     }
 
     private string GetPreviewSupportStatus(ModelPreviewSupport support)
@@ -1973,40 +1970,58 @@ public sealed partial class MainWindow : Window, IDisposable
         ImGui.Checkbox($"{T(TextKey.YoungNpc)}###include-young", ref includeYoungNpc);
     }
 
-    private bool MatchesActorFilter(ActorEntry actor)
+    private static bool IsPlayerActor(ActorEntry actor)
+        => actor.Key.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc;
+
+    private ActorSnapshot? ResolveActorForFilter(LogicalActorKey key)
     {
-        if (!string.IsNullOrWhiteSpace(actorFilter)
-            && !plugin.ContainsGameText(actor.Name, actorFilter))
-            return false;
-
-        if (selectedActorType == 1 && actor.Kind != Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc)
-            return false;
-        if (selectedActorType == 2 && actor.Kind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc)
-            return false;
-
-        if (selectedActorOutfitState != 0)
-        {
-            var pinned = IsActorPinnedForDraw(actor.Key);
-            var modified = IsActorModifiedForDraw(actor.Key);
-            if (selectedActorOutfitState == 1 && (modified || pinned))
-                return false;
-            if (selectedActorOutfitState == 2 && (!modified || pinned))
-                return false;
-            if (selectedActorOutfitState == 3 && !pinned)
-                return false;
-        }
-
-        var race = HumanRaces[selectedActorRace];
         var resolveStart = UiTimestamp();
-        var resolved = plugin.TryResolveActorRepresentation(actor.Key, out _, out var representation);
+        var resolved = plugin.TryResolveActorRepresentation(key, out _, out var representation);
         AddUiTiming(7, resolveStart);
-        if (!resolved)
-            return false;
-        if (race != 0 && representation.Race != race)
-            return false;
+        return resolved ? representation : null;
+    }
 
-        var gender = HumanGenders[selectedActorGender];
-        return gender == byte.MaxValue || representation.Gender == gender;
+    internal static ActorEntry[] FilterActors(IReadOnlyList<ActorEntry> source, string name, int actorType,
+        int outfitState, int raceIndex, int genderIndex, Dalamud.Game.ClientLanguage language,
+        Func<LogicalActorKey, bool> isPinned, Func<LogicalActorKey, bool> isModified,
+        Func<LogicalActorKey, ActorSnapshot?> resolve)
+    {
+        var hasName = !string.IsNullOrWhiteSpace(name);
+        var race = HumanRaces[raceIndex];
+        var gender = HumanGenders[genderIndex];
+        return source.Where(Matches).ToArray();
+
+        bool Matches(ActorEntry actor)
+        {
+            if (hasName && !GameTextComparison.Contains(actor.Name, name, language))
+                return false;
+            if (actorType == 1 && !IsPlayerActor(actor))
+                return false;
+            if (actorType is 2 or 3 && IsPlayerActor(actor))
+                return false;
+
+            if (outfitState != 0)
+            {
+                var pinned = isPinned(actor.Key);
+                if (outfitState == 1 && (pinned || isModified(actor.Key)))
+                    return false;
+                if (outfitState == 2 && (pinned || !isModified(actor.Key)))
+                    return false;
+                if (outfitState == 3 && !pinned)
+                    return false;
+            }
+
+            var representation = resolve(actor.Key);
+            if (representation is null)
+                return false;
+            // A non-human draw can retain the original actor's human attributes.
+            if (representation.CurrentAppearance is { Category: not ModelCategory.Human })
+                return actorType != 3 && race == 0 && gender == byte.MaxValue;
+
+            return (actorType != 3 || representation.BodyType == (byte)NpcAge.Young)
+                && (race == 0 || representation.Race == race)
+                && (gender == byte.MaxValue || representation.Gender == gender);
+        }
     }
 
     private string[] ActorOutfitStateNames()

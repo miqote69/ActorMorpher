@@ -20,7 +20,8 @@ public sealed class MdlPreviewParser
         byte[] data,
         byte? facialFeatures = null,
         ushort? imcAttributeMask = null,
-        bool? hasTail = null)
+        bool? hasTail = null,
+        bool readHairFlow = false)
     {
         ArgumentNullException.ThrowIfNull(data);
         if (data.Length < FileHeaderSize)
@@ -56,8 +57,9 @@ public sealed class MdlPreviewParser
                 var offset = reader.ReadByte();
                 var type = reader.ReadByte();
                 var usage = reader.ReadByte();
-                reader.Skip(4);
-                if (stream != byte.MaxValue)
+                var usageIndex = reader.ReadByte();
+                reader.Skip(3);
+                if (stream != byte.MaxValue && usageIndex == 0)
                     elements.Add(new VertexElement(stream, offset, type, usage));
             }
             declarations[declarationIndex] = elements.ToArray();
@@ -157,7 +159,7 @@ public sealed class MdlPreviewParser
             if (position == default || !CanRead(mesh, position))
                 continue;
 
-            var vertices = ReadVertices(data, vertexOffsets[0], vertexBufferSizes[0], mesh, declarations[meshIndex]);
+            var vertices = ReadVertices(data, vertexOffsets[0], vertexBufferSizes[0], mesh, declarations[meshIndex], readHairFlow);
             var indices = ReadIndices(
                 data,
                 indexOffsets[0],
@@ -189,11 +191,14 @@ public sealed class MdlPreviewParser
         uint bufferOffset,
         uint bufferSize,
         Mesh mesh,
-        IReadOnlyList<VertexElement> elements)
+        IReadOnlyList<VertexElement> elements,
+        bool readHairFlow)
     {
         var vertices = new ModelPreviewSourceVertex[mesh.VertexCount];
         var streamEnd = checked((long)bufferOffset + bufferSize);
-        foreach (var element in elements.Where(element => element.Usage is 0 or 1 or 2 or 4 or 7 && CanRead(mesh, element)))
+        var readable = elements.Where(element => (element.Usage is 0 or 1 or 2 or 3 or 4 or 7
+            || readHairFlow && element is { Usage: 5, Type: 8 }) && CanRead(mesh, element)).ToArray();
+        foreach (var element in readable)
         {
             var streamStart = checked((long)bufferOffset + mesh.StreamOffsets[element.Stream]);
             var requiredEnd = checked(streamStart
@@ -207,14 +212,15 @@ public sealed class MdlPreviewParser
         for (var vertexIndex = 0; vertexIndex < vertices.Length; ++vertexIndex)
         {
             Vector4? position = null;
+            Vector3? normal = null;
+            var flow = Vector3.Zero;
             Vector4? uv = null;
             Vector4? color = null;
             Vector4? boneWeights = null;
+            var extraWeights = Vector4.Zero;
             ModelPreviewBoneIndices? boneIndices = null;
-            foreach (var element in elements)
+            foreach (var element in readable)
             {
-                if (element.Usage is not (0 or 1 or 2 or 4 or 7) || !CanRead(mesh, element))
-                    continue;
                 var offset = checked((int)((long)bufferOffset
                     + mesh.StreamOffsets[element.Stream]
                     + (long)vertexIndex * mesh.Strides[element.Stream]
@@ -228,12 +234,24 @@ public sealed class MdlPreviewParser
                 switch (element.Usage)
                 {
                     case 0 when position is null: position = value; break;
-                    case 1 when boneWeights is null: boneWeights = value; break;
-                    case 4 when uv is null: uv = value; break;
+                    case 1 when boneWeights is null:
+                        boneWeights = value;
+                        if (element.Type == 17)
+                            extraWeights = ReadVector(data.AsSpan(offset + 4), 8);
+                        break;
+                    case 3 when normal is null && element.Type is 2 or 3 or 14:
+                        normal = new Vector3(value.X, value.Y, value.Z);
+                        break;
+                    case 4 when uv is null:
+                        // The ZW padding of a two-component declaration is not a face decal UV.
+                        uv = element.Type is 0 or 1 or 2 or 13 or 16 ? new Vector4(value.X, value.Y, -1, -1) : value;
+                        break;
+                    case 5: flow = new Vector3(value.X, value.Y, value.Z) * 2 - Vector3.One; break;
                     case 7 when color is null: color = value; break;
                 }
             }
-            vertices[vertexIndex] = new ModelPreviewSourceVertex(position, null, uv, color, boneWeights, boneIndices);
+            vertices[vertexIndex] = new ModelPreviewSourceVertex(position, normal, uv, color, boneWeights, boneIndices, extraWeights)
+                { HairFlow = flow };
         }
         return vertices;
     }
@@ -358,8 +376,7 @@ public sealed class MdlPreviewParser
             2 => new(ReadSingle(source), ReadSingle(source[4..]), ReadSingle(source[8..]), 1),
             3 => new(ReadSingle(source), ReadSingle(source[4..]), ReadSingle(source[8..]), ReadSingle(source[12..])),
             4 => new(source[2] / 255f, source[1] / 255f, source[0] / 255f, source[3] / 255f),
-            5 => new(source[0] / 255f, source[1] / 255f, source[2] / 255f, source[3] / 255f),
-            8 => new(source[0] / 255f, source[1] / 255f, source[2] / 255f, source[3] / 255f),
+            5 or 8 or 17 => new(source[0] / 255f, source[1] / 255f, source[2] / 255f, source[3] / 255f),
             13 => new(ReadHalf(source), ReadHalf(source[2..]), 0, 1),
             14 => new(ReadHalf(source), ReadHalf(source[2..]), ReadHalf(source[4..]), ReadHalf(source[6..])),
             16 => new(
@@ -367,11 +384,6 @@ public sealed class MdlPreviewParser
                 BinaryPrimitives.ReadUInt16LittleEndian(source[2..]),
                 0,
                 1),
-            17 => new(
-                BinaryPrimitives.ReadUInt16LittleEndian(source),
-                BinaryPrimitives.ReadUInt16LittleEndian(source[2..]),
-                BinaryPrimitives.ReadUInt16LittleEndian(source[4..]),
-                BinaryPrimitives.ReadUInt16LittleEndian(source[6..])),
             _ => throw new InvalidDataException($"Unsupported MDL position type {type}."),
         };
 
@@ -384,11 +396,7 @@ public sealed class MdlPreviewParser
                 BinaryPrimitives.ReadUInt16LittleEndian(source[2..]),
                 0,
                 0),
-            17 => new(
-                BinaryPrimitives.ReadUInt16LittleEndian(source),
-                BinaryPrimitives.ReadUInt16LittleEndian(source[2..]),
-                BinaryPrimitives.ReadUInt16LittleEndian(source[4..]),
-                BinaryPrimitives.ReadUInt16LittleEndian(source[6..])),
+            17 => new(source[0], source[1], source[2], source[3], source[4], source[5], source[6], source[7]),
             _ => throw new InvalidDataException($"Unsupported MDL blend-index type {type}."),
         };
 

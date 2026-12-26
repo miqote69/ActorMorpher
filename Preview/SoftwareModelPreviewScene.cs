@@ -17,32 +17,34 @@ public readonly record struct SoftwareModelPreviewTriangle(
     string MaterialPath,
     bool ShowBackfaces,
     bool IsBodySkin,
-    bool IsLowerBodyEquipment);
+    bool IsLowerBodyEquipment,
+    Vector4 FirstColor = default,
+    Vector4 SecondColor = default,
+    Vector4 ThirdColor = default,
+    Vector2 FirstUv2 = default,
+    Vector2 SecondUv2 = default,
+    Vector2 ThirdUv2 = default)
+{
+    public bool IsLowerBodySkin { get; init; }
+    public Vector3 FirstHairFlow { get; init; }
+    public Vector3 SecondHairFlow { get; init; }
+    public Vector3 ThirdHairFlow { get; init; }
+}
 
 public sealed record SoftwareModelPreviewScene(
     IReadOnlyList<SoftwareModelPreviewTriangle> Triangles,
     ModelPreviewBounds Bounds,
-    long SourceTriangleCount);
+    long SourceTriangleCount)
+{
+    public ModelPreviewBounds? FaceBounds { get; init; }
+}
 
 public readonly record struct SoftwareModelPreviewView(
     SoftwareModelPreviewScene Scene,
     float Yaw,
     float Pitch,
-    float Zoom);
-
-public readonly record struct SoftwareModelPreviewProjectedTriangle(
-    Vector2 First,
-    Vector2 Second,
-    Vector2 Third,
-    Vector2 FirstUv,
-    Vector2 SecondUv,
-    Vector2 ThirdUv,
-    float Depth,
-    Vector4 Color,
-    Vector4 FirstTextureTint,
-    Vector4 SecondTextureTint,
-    Vector4 ThirdTextureTint,
-    string MaterialPath,
-    bool IsBackFacing,
-    bool IsBodySkin,
-    bool IsLowerBodyEquipment);
+    float Zoom)
+{
+    public bool IsFace { get; init; }
+    public ModelPreviewBounds? FaceBounds => IsFace ? Scene.FaceBounds : null;
+}

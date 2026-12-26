@@ -115,6 +115,7 @@ public sealed class ModelPreviewMeshBuilder
         }
 
         var vertices = new ModelPreviewVertex[source.Vertices.Length];
+        var skin = source.Bones is { Count: > 0 } ? new ModelPreviewSkin[vertices.Length] : null;
         for (var i = 0; i < vertices.Length; ++i)
         {
             var input = source.Vertices[i];
@@ -123,13 +124,18 @@ public sealed class ModelPreviewMeshBuilder
                 : generatedNormals[i].LengthSquared() > MinimumNormalLengthSquared && IsFinite(generatedNormals[i])
                     ? Vector3.Normalize(generatedNormals[i])
                     : Vector3.UnitY;
-            var uv = input.UV is { } sourceUv && IsFinite(sourceUv)
-                ? new Vector2(sourceUv.X, sourceUv.Y)
-                : Vector2.Zero;
+            var sourceUv = input.UV ?? new Vector4(0, 0, -1, -1);
+            var uv = float.IsFinite(sourceUv.X) && float.IsFinite(sourceUv.Y)
+                ? new Vector2(sourceUv.X, sourceUv.Y) : Vector2.Zero;
+            var uv2 = float.IsFinite(sourceUv.Z) && float.IsFinite(sourceUv.W)
+                ? new Vector2(sourceUv.Z, sourceUv.W) : new Vector2(-1);
             var color = input.Color is { } sourceColor && IsFinite(sourceColor)
                 ? sourceColor
                 : Vector4.One;
-            vertices[i] = new ModelPreviewVertex(positions[i], normal, uv, color);
+            vertices[i] = new ModelPreviewVertex(positions[i], normal, uv, color)
+                { UV2 = uv2, HairFlow = IsFinite(input.HairFlow) ? input.HairFlow : default };
+            if (skin is not null)
+                skin[i] = input.Skin;
         }
 
         issue = default;
@@ -138,7 +144,9 @@ public sealed class ModelPreviewMeshBuilder
             source.MaterialPath,
             vertices,
             source.Indices.ToArray(),
-            new ModelPreviewBounds(minimum, maximum));
+            new ModelPreviewBounds(minimum, maximum),
+            source.Bones,
+            skin);
         return true;
     }
 

@@ -27,10 +27,11 @@ public sealed unsafe class NativeActorContinuity
         internal DepartingMinion? DepartingMinion { get; init; }
     }
 
-    internal NpcFollowerIdentity? ReadNpcFollower() => npcFollower?.ReadCurrent();
+    internal NpcFollowerIdentity? ReadNpcFollower(ushort index, ulong gameObjectId, nint address)
+        => ActorRoleAssignment.FindMatch(ReadActorRoles(), index, gameObjectId, address)?.Follower;
 
-    internal (IReadOnlyList<ActorRoleAssignment> Roles, NpcFollowerIdentity? Follower) ReadActorRoles()
-        => npcFollower?.ReadForRegistry() ?? ([], null);
+    internal IReadOnlyList<ActorRoleAssignment> ReadActorRoles()
+        => npcFollower?.ReadForRegistry() ?? [];
 
     public (ActorContinuityKey Key, ulong Lifetime) Read(GameObject* obj, uint territory)
         => Read(obj, territory, out _);
@@ -45,7 +46,7 @@ public sealed unsafe class NativeActorContinuity
         {
             if (npcFollower.IsFrameworkThread)
             {
-                if (ReadNpcFollower() is { } follower && follower.Matches(kind, obj->ObjectIndex, gameObjectId, address))
+                if (ReadNpcFollower(obj->ObjectIndex, gameObjectId, address) is { } follower)
                     return Observe(address, new(kind, 5, gameObjectId, obj->BaseId, territory), follower.SpawnId);
             }
             else if (living.TryGetValue(address, out var previous) && previous.FollowerSpawnId is not null)

@@ -58,7 +58,9 @@ public sealed partial class Plugin
         => current.Category == ModelCategory.Human && desired.Category == ModelCategory.Human
             && current.ModelCharaId == desired.ModelCharaId && current.ModelScale == desired.ModelScale
             && current.Customize.Length == 26 && desired.Customize.Length == 26
-            && (!current.Customize.AsSpan().SequenceEqual(desired.Customize.AsSpan())
+            && (current.ExtendedHeight != desired.ExtendedHeight
+                || current.ExtendedBust != desired.ExtendedBust
+                || !current.Customize.AsSpan().SequenceEqual(desired.Customize.AsSpan())
                 || !current.CustomizeColors.AsSpan().SequenceEqual(desired.CustomizeColors.AsSpan()))
             && CustomizeLiveRequest.CanApplyCustomizeDirectly(current, desired);
 
@@ -79,10 +81,11 @@ public sealed partial class Plugin
     {
         applied = customize.ApplyTo(current);
         var request = new CustomizeLiveRequest(Guid.Empty, actor.LogicalKey, actor.RepresentationKey,
-            customize.Customize, customize.CustomizeColors);
+            customize.Customize, customize.CustomizeColors, ExtendedHeight: customize.ExtendedHeight,
+            ExtendedBust: customize.ExtendedBust);
         var written = request.CanApplyColorsDirectly(current, applied)
             ? NativeCustomizeColors.TryApply(ObjectTable, actor, applied.CustomizeColors)
-            : NativeCustomizeMemory.TryApply(ObjectTable, actor, applied);
+            : TryApplyLiveCustomize(actor, current, applied);
         return written && PublishAppliedAppearance(actor, applied, false);
     }
 

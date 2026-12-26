@@ -2,6 +2,12 @@ namespace ActorMorpher.Preview;
 
 public static class ModelPreviewCameraFraming
 {
+    internal static float FaceDistance(ModelPreviewBounds bounds, float aspectRatio)
+    {
+        var half = bounds.Size * 0.5f;
+        return MathF.Max(half.Y, half.X / aspectRatio) / MathF.Tan(35 * MathF.PI / 360) * 1.25f + half.Z;
+    }
+
     public static bool TryCalculate(
         ModelPreviewBounds bounds,
         float aspectRatio,

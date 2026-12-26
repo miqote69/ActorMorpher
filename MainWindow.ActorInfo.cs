@@ -54,7 +54,8 @@ public sealed partial class MainWindow
             ImGui.TableSetColumnIndex(i % 2 * 2); ImGui.TextWrapped(T(label));
             ImGui.TableSetColumnIndex(i % 2 * 2 + 1);
             var value = appearance!.Customize.Length > index ? appearance.Customize[index] : (byte?)null;
-            var display = value?.ToString() ?? T(TextKey.Unavailable);
+            var extension = index switch { 3 => appearance.ExtendedHeight, 23 => appearance.ExtendedBust, _ => null };
+            var display = extension?.ToString() ?? value?.ToString() ?? T(TextKey.Unavailable);
             if (value is { } raw)
             {
                 if (index == 7) display = T((raw & 0x80) != 0 ? TextKey.Yes : TextKey.No);

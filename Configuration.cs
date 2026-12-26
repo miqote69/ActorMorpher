@@ -13,6 +13,7 @@ public sealed class Configuration : IPluginConfiguration
     public int Version { get; set; } = 6;
     public UiLanguage UiLanguage { get; set; } = UiLanguage.Automatic;
     public bool Enable3DPreview { get; set; } = true;
+    public Dictionary<ulong, List<ActorSizeRanges>> SizeRangesByCharacter { get; set; } = [];
     public FileDiagnosticMode FileDiagnosticMode { get; set; }
     public bool IncludeActorNamesInDiagnostics { get; set; }
     public bool IncludeRawAddressesInDiagnostics { get; set; }
@@ -37,6 +38,31 @@ public sealed class Configuration : IPluginConfiguration
     public Dictionary<ulong, List<PinnedOutfitConfiguration>> PinnedOutfitsByCharacter { get; set; } = [];
     public HashSet<EquipmentChoiceKey> FavoriteEquipment { get; set; } = [];
     public Dictionary<ulong, SavedGlamourPlates> GlamourPlates { get; set; } = [];
+
+    // Use the individual actor's identity even when the NPCs share appearance values.
+    // These are editor preferences and never create or depend on a pin.
+    public sealed record ActorSizeRanges(PinnedOutfitConfiguration Identity, bool Height, bool Bust);
+
+    internal (bool Height, bool Bust) GetSizeRanges(ulong owner, ActorEntry actor)
+    {
+        if (owner != 0 && SizeRangesByCharacter.TryGetValue(owner, out var settings))
+            foreach (var item in settings)
+                if (item.Identity.Matches(actor))
+                    return (item.Height, item.Bust);
+        return default;
+    }
+
+    internal void SetSizeRanges(ulong owner, ActorEntry actor, bool height, bool bust)
+    {
+        if (owner == 0) return;
+        if (!SizeRangesByCharacter.TryGetValue(owner, out var settings))
+            settings = SizeRangesByCharacter[owner] = [];
+        settings.RemoveAll(item => item.Identity.Matches(actor));
+        if (height || bust)
+            settings.Add(new(PinnedOutfitConfiguration.CreateAppearanceIdentity(actor), height, bust));
+        if (settings.Count == 0)
+            SizeRangesByCharacter.Remove(owner);
+    }
 
     internal bool MigrateLegacyPins(ulong owner)
     {

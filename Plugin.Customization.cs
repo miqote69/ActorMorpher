@@ -63,7 +63,8 @@ public sealed partial class Plugin
         }
         restoreStatus = string.Empty;
         var accepted = pendingCustomizeEdits.Submit(new(requestId, draft.Actor, draft.Representation,
-            draft.ToCustomize(), draft.ToColorOverrides(), customizeMasks, colorMask), appearanceApplyService.IsPending, DispatchCustomizeEdit);
+            draft.ToCustomize(), draft.ToColorOverrides(), customizeMasks, colorMask, draft.ExtendedHeight, draft.ExtendedBust),
+            appearanceApplyService.IsPending, DispatchCustomizeEdit);
         if (accepted && draft.HasChanges)
             appearancePersistence.RememberOriginalCustomize(draft);
         message = accepted ? "Applying character customization." : "Character customization could not be applied.";
@@ -87,19 +88,23 @@ public sealed partial class Plugin
             || !ClientState.IsLoggedIn || current.RepresentationKey.TerritoryId != ClientState.TerritoryType
             || actorRegistry.CaptureCustomizeAppearance(current) is not { Category: ModelCategory.Human, Customize.Length: 26 } appearance)
             return false;
+        current = ResolveWeaponActor(current);
+        var useModelEquipment = appearancePersistence.HasLocalModelSearchAppearance(current.LogicalKey);
         var desired = request.CreateAppearance(appearance);
+        if (!useModelEquipment)
+            desired = desired.WithCapturedWeaponJob(current.LocalWeaponJob);
         var colorsOnly = request.CanApplyColorsDirectly(appearance, desired);
         if (colorsOnly || CustomizeLiveRequest.CanApplyCustomizeDirectly(appearance, desired))
         {
             var applied = colorsOnly
                 ? NativeCustomizeColors.TryApply(ObjectTable, current, desired.CustomizeColors)
-                : NativeCustomizeMemory.TryApply(ObjectTable, current, desired);
+                : TryApplyLiveCustomize(current, appearance, desired);
             if (!applied || !PublishAppliedAppearance(current, desired, true))
                 return false;
             CustomizeOperationCompleted?.Invoke(request.RequestId, true);
             return true;
         }
-        if (appearancePersistence.HasLocalModelSearchAppearance(current.LogicalKey))
+        if (useModelEquipment)
             desired = desired with { UsesRetainedPlayerEquipment = true };
         if (!appearanceApplyService.TryApply(current, desired, out var operationId, out _))
             return false;
@@ -107,24 +112,44 @@ public sealed partial class Plugin
         return true;
     }
 
+    private bool TryApplyLiveCustomize(ActorSnapshot actor, AppearanceData current, AppearanceData desired)
+    {
+        float? scale = desired.ExtendedHeight.HasValue ? CustomizeCatalog.GetHeightScale(desired)
+            : current.ExtendedHeight.HasValue ? desired.ModelScale : null;
+        // On leaving the extended range let UpdateDrawData restore the native
+        // deformer, even if the requested byte is still the same 0 or 100.
+        var scaleOnly = (scale.HasValue || desired.ExtendedBust.HasValue)
+            && (!current.ExtendedBust.HasValue || desired.ExtendedBust.HasValue)
+            && current.Customize.AsSpan().SequenceEqual(desired.Customize.AsSpan())
+            && current.CustomizeColors.AsSpan().SequenceEqual(desired.CustomizeColors.AsSpan());
+        return NativeCustomizeMemory.TryApply(ObjectTable, actor, desired, scale, scaleOnly, drawObjectInjector.BustScale);
+    }
+
     private bool PublishAppliedAppearance(ActorSnapshot current, AppearanceData appearance, bool customizeEdit,
         byte? modelSearchWeaponJob = null)
     {
-        if (!actorRegistry.RecordAppliedAppearance(current.LogicalKey, current.RepresentationKey, appearance))
+        var published = current.LocalWeaponJob.HasValue || appearance.CapturedWeaponJob.HasValue
+            ? appearance.ForPublication(current.ClassJob) : appearance.WithoutWeaponRequest();
+        if (!actorRegistry.RecordAppliedAppearance(current.LogicalKey, current.RepresentationKey, published))
             return false;
         appearancePersistence.RecordModel(current, appearance, modelSearchWeaponJob);
         drawObjectInjector.EnablePersistentAppearance(current);
         if (customizeEdit && !ShareNpcCustomize(current, appearance)
             && actorRegistry.TryGet(current.LogicalKey, out var entry))
-            pinnedOutfitStore.UpdateCustomize(entry, appearance.Customize, appearance.CustomizeColors);
+            pinnedOutfitStore.UpdateCustomize(entry, appearance.Customize, appearance.CustomizeColors,
+                appearance.ExtendedHeight, appearance.ExtendedBust);
         return true;
     }
 }
 
 internal sealed record CustomizeLiveRequest(Guid RequestId, LogicalActorKey Actor, ActorRepresentationKey Representation,
     ImmutableArray<byte> Customize, ImmutableArray<CustomizeColorOverride> Colors,
-    ImmutableArray<byte> CustomizeMasks = default, uint ColorMask = uint.MaxValue)
+    ImmutableArray<byte> CustomizeMasks = default, uint ColorMask = uint.MaxValue, int? ExtendedHeight = null,
+    int? ExtendedBust = null)
 {
+    internal bool ChangesHeight => CustomizeMasks.IsDefault || CustomizeMasks[3] != 0;
+    internal bool ChangesBust => CustomizeMasks.IsDefault || CustomizeMasks[23] != 0;
+
     internal AppearanceData CreateAppearance(AppearanceData current)
     {
         var customize = Customize;
@@ -139,13 +164,17 @@ internal sealed record CustomizeLiveRequest(Guid RequestId, LogicalActorKey Acto
             : current.CustomizeColors.Where(color => (ColorMask & (1u << color.Index)) == 0)
                 .Concat(Colors.Where(color => (ColorMask & (1u << color.Index)) != 0))
                 .OrderBy(color => color.Index).ToImmutableArray();
-        return current with { Customize = customize, CustomizeColors = colors };
+        return current with { Customize = customize, CustomizeColors = colors,
+            ExtendedHeight = ChangesHeight ? ExtendedHeight : current.ExtendedHeight,
+            ExtendedBust = ChangesBust ? ExtendedBust : current.ExtendedBust };
     }
 
     internal bool CanApplyColorsDirectly(AppearanceData current, AppearanceData? desired = null)
     {
         desired ??= CreateAppearance(current);
-        return desired.Customize.AsSpan().SequenceEqual(current.Customize.AsSpan())
+        return desired.ExtendedHeight == current.ExtendedHeight
+            && desired.ExtendedBust == current.ExtendedBust
+            && desired.Customize.AsSpan().SequenceEqual(current.Customize.AsSpan())
             && current.CustomizeColors.All(previous => desired.CustomizeColors.Any(next => next.Index == previous.Index));
     }
 
@@ -188,6 +217,8 @@ internal sealed class CustomizeLiveApplyQueue
             request = request with
             {
                 Customize = customize,
+                ExtendedHeight = request.ChangesHeight ? request.ExtendedHeight : previous.ExtendedHeight,
+                ExtendedBust = request.ChangesBust ? request.ExtendedBust : previous.ExtendedBust,
                 Colors = colors,
                 CustomizeMasks = request.CustomizeMasks.IsDefault || previous.CustomizeMasks.IsDefault ? default
                     : request.CustomizeMasks.Select((mask, index) => (byte)(mask | previous.CustomizeMasks[index])).ToImmutableArray(),

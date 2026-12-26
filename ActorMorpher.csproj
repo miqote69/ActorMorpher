@@ -9,6 +9,7 @@
     <IconUrl>https://raw.githubusercontent.com/miqote69/ActorMorpher/main/images/icon-v18.png</IconUrl>
   </PropertyGroup>
   <ItemGroup>
+    <Reference Include="TerraFX.Interop.Windows" Private="false" />
     <PackageReference Include="LuminaSupplemental.Excel" Version="4.3.7" />
   </ItemGroup>
   <ItemGroup>

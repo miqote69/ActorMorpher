@@ -15,6 +15,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\ActorMorpher.csproj" />
+    <Reference Include="TerraFX.Interop.Windows" Private="true" />
     <Reference Update="Dalamud">
       <Private>true</Private>
     </Reference>

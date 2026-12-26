@@ -18,6 +18,189 @@ public sealed class PinnedWeaponJobTests
     private const byte Pictomancer = 42;
     private const byte Paladin = 19;
     private const byte WhiteMage = 24;
+    private const byte Fisher = 18;
+    private const byte Miner = 16;
+    private const ulong Rod = 12885629985UL;
+    private const ulong Pick = 12885629785UL;
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void FirstUnpinnedHairEditKeepsHairAndLeavesTheMinersPickAlone(bool freeColor)
+    {
+        var state = new ActorAppearancePersistence();
+        var current = Appearance(Rod, 0) with { HatVisible = false, ModelScale = 1.2f };
+        var fisher = Actor(Fisher, current).Current;
+        var draft = state.CreateCustomizeDraft(fisher, current);
+        if (freeColor) draft.SetColor(10, new(.2f, .4f, .6f));
+        else draft.SetValue(10, 77);
+        var request = new CustomizeLiveRequest(Guid.NewGuid(), draft.Actor, draft.Representation,
+            draft.ToCustomize(), draft.ToColorOverrides());
+        var desired = request.CreateAppearance(current);
+        Assert.Equal(freeColor, request.CanApplyColorsDirectly(current, desired));
+        Assert.True(CustomizeLiveRequest.CanApplyCustomizeDirectly(current, desired));
+        state.RecordModel(fisher, desired);
+
+        var miner = Actor(Miner, Appearance(Pick, 33)).Current;
+        var create = state.GetCreateAppearance(miner, 0, out var partial)!;
+        Assert.False(partial);
+        Assert.Null(create.Mainhand);
+        Assert.Null(create.Offhand);
+        Assert.Equal(default, create.MainhandDyes);
+        Assert.Equal(default, state.GetWeaponDyes(miner, false, Rod));
+        Assert.Equal(desired.Customize, create.Customize);
+        Assert.Equal(desired.CustomizeColors, create.CustomizeColors);
+        Assert.Equal(desired.Equipment, create.Equipment);
+        Assert.Equal(desired.ModelScale, create.ModelScale);
+        Assert.False(create.HatVisible);
+        Assert.Equal(Pick, state.GetRetainedAppearance(miner)!.Mainhand);
+        Character native = default;
+        native.DrawData.Weapon(DrawDataContainer.WeaponSlot.MainHand).ModelId.Value = Pick;
+        native.DrawData.Weapon(DrawDataContainer.WeaponSlot.OffHand).ModelId.Value = 33;
+        NativeDrawObjectInjector.SubstituteBacking(&native, create);
+        Assert.Equal(Pick, native.DrawData.Weapon(DrawDataContainer.WeaponSlot.MainHand).ModelId.Value);
+        Assert.Equal(33UL, native.DrawData.Weapon(DrawDataContainer.WeaponSlot.OffHand).ModelId.Value);
+        var returned = state.GetCreateAppearance(fisher, 0, out _)!;
+        Assert.Equal(Rod, returned.Mainhand);
+        Assert.Equal(0UL, returned.Offhand);
+        Assert.Equal(current.MainhandDyes, returned.MainhandDyes);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void IndependentHandJobsSurviveArmorOnlyPasteAndAbsentActorRepinning(bool hasModel, bool removeOffhand)
+    {
+        var config = new Configuration();
+        var store = Store(config);
+        var state = new ActorAppearancePersistence(() => 1, store.GetWeaponPinScope);
+        var fisher = Actor(Fisher, Appearance(Rod, 31)).Current;
+        var miner = Actor(Miner, Appearance(Pick, 32) with { MainhandDyes = default }).Current;
+        if (hasModel) state.RecordModel(fisher, fisher.CurrentAppearance!);
+        var red = new WeaponDyes(new(1, 0, 0), null);
+        var blue = removeOffhand ? default : new WeaponDyes(null, new(0, 0, 1));
+        var offhand = removeOffhand ? 0UL : 43UL | (7UL << 48);
+        var dyedRod = Rod | (4UL << 56);
+        state.RecordWeapon(fisher, false, dyedRod, red);
+        state.RecordWeapon(miner, true, offhand, blue);
+        var armor = EquipmentDisplayFormatting.CreateHumanOutfit(miner.CurrentAppearance! with
+        {
+            Equipment = Enumerable.Repeat(0x100025UL, 10).ToImmutableArray(),
+        })!;
+        Plugin.RecordEquipmentCopy(state, miner, EquipmentCopyData.FromOutfit(armor),
+            hasModel ? null : EquipmentDisplayFormatting.CreateHumanOutfit(miner.CurrentAppearance!), Miner);
+
+        // A draw/readback snapshot may lose its local flag after the edit.
+        var copy = miner with { IsLocalPlayer = false };
+        var now = state.GetCreateAppearance(copy, 0, out var partial)!;
+        Assert.Equal(!hasModel, partial);
+        Assert.Equal(0x100025UL, now.Equipment[1]);
+        Assert.Null(now.Mainhand);
+        Assert.Equal(default, now.MainhandDyes);
+        Assert.Equal(default, state.GetWeaponDyes(copy, false, Rod));
+        Assert.Equal(offhand, now.Offhand);
+        Assert.Equal(blue, now.OffhandDyes);
+        var returned = state.GetCreateAppearance(fisher, 0, out _)!;
+        Assert.Equal(dyedRod, returned.Mainhand);
+        Assert.Equal(red, state.GetWeaponDyes(fisher, false, Rod));
+        Assert.Null(returned.Offhand);
+        Assert.Equal(default, returned.OffhandDyes);
+        Assert.Equal(default, state.GetWeaponDyes(fisher, true, offhand));
+
+        Assert.Equal((1, 0), Plugin.PinModifiedActors(store, state, [], _ => false,
+            _ => throw new InvalidOperationException()));
+        var pin = Assert.Single(config.PinnedOutfitsByCharacter[1]);
+        Assert.Equal(Miner, pin.WeaponClassJob);
+        Assert.True(pin.Appearance!.Mainhand is null or Pick);
+        Assert.Equal(default, pin.Appearance.MainhandDyes);
+        Assert.Equal(offhand, pin.Appearance.Offhand);
+        Assert.Equal(blue, pin.Appearance.OffhandDyes);
+    }
+
+    [Fact]
+    public void ResettingCustomizeAfterAJobChangeCapturesTheNewWeaponsWhenPromotingAPartialEdit()
+    {
+        var state = new ActorAppearancePersistence();
+        var fisher = Actor(Fisher, Appearance(Rod, 0)).Current;
+        state.RecordWeapon(fisher, false, Rod, fisher.CurrentAppearance!.MainhandDyes);
+        var oldDraft = state.CreateCustomizeDraft(fisher, fisher.CurrentAppearance);
+        state.RememberOriginalCustomize(oldDraft);
+        var live = Appearance(Pick, 33) with
+        {
+            Customize = oldDraft.Original.SetItem(10, 77), MainhandDyes = default,
+        };
+        var miner = Actor(Miner, live).Current;
+        var draft = state.CreateCustomizeDraft(miner, live);
+        draft.Reset();
+        state.RecordModel(miner, draft.CreateAppearance(live));
+        var now = state.GetCreateAppearance(miner, 0, out var partial)!;
+        Assert.False(partial);
+        Assert.Equal<byte>(oldDraft.Original, now.Customize);
+        Assert.Equal(Pick, now.Mainhand);
+        Assert.Equal(33UL, now.Offhand);
+        Assert.Equal(default, now.MainhandDyes);
+        var returned = state.GetCreateAppearance(fisher, 0, out _)!;
+        Assert.Null(returned.Mainhand);
+        Assert.Null(returned.Offhand);
+        Assert.Equal(default, state.GetWeaponDyes(fisher, false, Rod));
+    }
+
+    [Theory]
+    [InlineData(ObjectKind.Companion)]
+    [InlineData(ObjectKind.EventNpc)]
+    [InlineData(ObjectKind.Pc)]
+    public void UnrelatedActorsKeepTheirManualWeaponsWhenTheLocalPlayerChangesJobs(ObjectKind kind)
+    {
+        var state = new ActorAppearancePersistence();
+        var actor = Actor(WhiteMage, Appearance(11, 12), kind).Current with { IsLocalPlayer = false };
+        var current = (actor with { ClassJob = Paladin }).WithLocalWeaponJob(999, 456, Miner);
+        Assert.Null(current.LocalWeaponJob);
+        Assert.True(Plugin.WeaponJobMatches(11, actor.LocalWeaponJob, current.ClassJob));
+        state.RecordWeapon(actor, false, 11, actor.CurrentAppearance!.MainhandDyes);
+        Assert.Equal(11UL, state.GetCreateAppearance(current, 0, out _)!.Mainhand);
+        Assert.Equal(actor.CurrentAppearance.MainhandDyes, state.GetWeaponDyes(current, false, 11));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void UnspecifiedHandsDoNotTriggerRedrawOrMaskOtherChanges(bool pinMain, bool pinOff)
+    {
+        var live = Appearance(4295164233UL, 4295164283UL) with
+        {
+            OffhandDyes = new(new DyeColor(0, 1, 0), null),
+        };
+        var saved = live with
+        {
+            Mainhand = pinMain ? live.Mainhand : null,
+            Offhand = pinOff ? live.Offhand : null,
+            MainhandDyes = pinMain ? live.MainhandDyes : default,
+            OffhandDyes = pinOff ? live.OffhandDyes : default,
+        };
+        var config = new Configuration();
+        Store(config).PinCurrent([Actor(20, saved)], _ => saved);
+        var store = Store(RoundTrip(config));
+        var actor = Actor(20, live);
+        Assert.True(store.TryGetAppearanceForCurrentJob(actor, out var request));
+        var comparison = PinnedOutfitStore.ForPinComparison(live, request);
+        Assert.True(PinnedOutfitStore.AppearanceEquals(live, comparison));
+        var changedArmor = live with { Equipment = live.Equipment.SetItem(1, 42UL) };
+        Assert.False(PinnedOutfitStore.AppearanceEquals(changedArmor, comparison));
+        Assert.True(PinnedOutfitStore.CanMaintainWithOutfit(changedArmor, comparison));
+        Assert.False(PinnedOutfitStore.CanMaintainWithOutfit(live with { ModelScale = 2 }, comparison));
+        Assert.Equal(saved.Mainhand, request.Mainhand);
+        Assert.Equal(saved.Offhand, request.Offhand);
+        Assert.True(store.TryGetAppearance(actor, out var stored));
+        Assert.True(PinnedOutfitStore.AppearanceEquals(saved, stored));
+
+        var changed = live with { Mainhand = 0, Offhand = 0 };
+        Assert.Equal(!pinMain && !pinOff, PinnedOutfitStore.CanMaintainWithOutfit(changed,
+            PinnedOutfitStore.ForPinComparison(changed, request)));
+        var empty = request with { Mainhand = 0 };
+        Assert.False(PinnedOutfitStore.CanMaintainWithOutfit(live,
+            PinnedOutfitStore.ForPinComparison(live, empty)));
+    }
 
     [Theory]
     [InlineData(Pictomancer, true)]
@@ -52,6 +235,36 @@ public sealed class PinnedWeaponJobTests
             config = RoundTrip(config);
             store = Store(config);
         }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(Miner)]
+    public void LivePinUsesTheSourceJobAtCaptureWhenTheListedJobIsZeroOrStale(byte listedJob)
+    {
+        var config = new Configuration();
+        var listed = Actor(listedJob, Appearance(Pick, 33));
+        var live = Appearance(Rod, 0);
+        var copy = listed.Current with
+        {
+            RepresentationKey = new(201, 202, 203, true, 144),
+            IsLocalPlayer = false, ClassJob = 0, CurrentAppearance = live,
+        };
+        var captured = copy.WithLocalWeaponJob(listed.Key.GameObjectId, 12345, Fisher);
+        Assert.Equal((1, 0), Store(config).PinCurrent([listed],
+            _ => live.WithCapturedWeaponJob(captured.LocalWeaponJob)));
+        var pin = Assert.Single(config.PinnedOutfitsByCharacter[1]);
+        Assert.Equal(Fisher, pin.WeaponClassJob);
+        Assert.Null(pin.Appearance!.CapturedWeaponJob);
+        Assert.True(PinnedOutfitStore.AppearanceEquals(live, pin.Appearance));
+
+        var loaded = Store(RoundTrip(config));
+        Assert.True(loaded.TryGetAppearanceForCurrentJob(Actor(Fisher, Appearance(11, 12)), out var matching));
+        Assert.Equal(Rod, matching.Mainhand);
+        Assert.Equal(0UL, matching.Offhand);
+        Assert.True(loaded.TryGetAppearanceForCurrentJob(Actor(Miner, Appearance(Pick, 33)), out var other));
+        Assert.Equal(Pick, other.Mainhand);
+        Assert.Equal(33UL, other.Offhand);
     }
 
     [Fact]
@@ -330,7 +543,7 @@ public sealed class PinnedWeaponJobTests
     }
 
     [Fact]
-    public void JobScopeDoesNotRestrictNpcPinsOrUnpinnedManualAppearanceChanges()
+    public void JobScopeDoesNotRestrictNpcPinsOrAnotherPlayersUnpinnedAppearance()
     {
         var config = new Configuration();
         var store = Store(config);
@@ -340,9 +553,149 @@ public sealed class PinnedWeaponJobTests
         Assert.True(store.TryGetAppearanceForCurrentJob(Actor(Paladin, Appearance(22, 33), ObjectKind.EventNpc), out var effective));
         Assert.Same(saved, effective);
         var state = new ActorAppearancePersistence(() => 1, store.GetWeaponPinScope);
-        var player = Actor(Pictomancer, saved).Current;
+        var player = (Actor(Pictomancer, saved).Current with { IsLocalPlayer = false })
+            .WithLocalWeaponJob(555, 666, Paladin);
+        Assert.False(player.IsLocalPlayer);
+        Assert.Equal(Pictomancer, player.ClassJob);
         state.RecordModel(player, saved);
-        Assert.Equal(saved.Mainhand, state.GetCreateAppearance(Actor(Paladin, Appearance(22, 33)).Current, 0, out _)!.Mainhand);
+        var changed = player with { ClassJob = Paladin, CurrentAppearance = Appearance(22, 33) };
+        Assert.Equal(saved.Mainhand, state.GetCreateAppearance(changed, 0, out _)!.Mainhand);
+        Assert.Equal(saved.MainhandDyes, state.GetWeaponDyes(changed, false, saved.Mainhand));
+    }
+
+    [Theory]
+    [InlineData(false, false, 11, true)]
+    [InlineData(true, false, 11, true)]
+    [InlineData(false, true, 12, false)]
+    [InlineData(true, true, 12, false)]
+    [InlineData(false, false, 99, true)]
+    [InlineData(true, true, 99, true)]
+    public void AMatchingPinSuppliesItsOwnDrawColorWithoutMaskingTheComparison(
+        bool hasModel, bool offhand, int otherModel, bool dyed)
+    {
+        var store = Store(new Configuration());
+        var state = new ActorAppearancePersistence(() => 1, store.GetWeaponPinScope);
+        var red = new WeaponDyes(null, new(1, 0, 0));
+        var saved = Appearance(11, 12) with
+        {
+            MainhandDyes = offhand ? default : red,
+            OffhandDyes = offhand ? red : default,
+        };
+        var original = Actor(Pictomancer, saved);
+        var changed = Actor(Paladin, saved);
+        if (hasModel) state.RecordModel(original.Current, saved);
+        Assert.Equal((1, 0), store.PinCurrent([original], _ => saved));
+        var otherDyes = dyed ? new WeaponDyes(new(0, 0, 1), null) : default;
+        state.RecordWeapon(changed.Current, offhand, (ulong)otherModel, otherDyes);
+
+        var create = state.GetCreateAppearance(original.Current, 0, out _)!;
+        Assert.Equal(saved.Mainhand, create.Mainhand);
+        Assert.Equal(saved.MainhandDyes, create.MainhandDyes);
+        Assert.Equal(saved.Offhand, create.Offhand);
+        Assert.Equal(saved.OffhandDyes, create.OffhandDyes);
+        var rendered = (offhand ? 12UL : 11UL) | (7UL << 48);
+        Assert.Equal(default, state.GetWeaponDyes(original.Current, offhand, rendered));
+        Assert.Equal(default, state.GetWeaponDyes(changed.Current, offhand, (ulong)otherModel));
+        Assert.Equal(red, state.GetDrawWeaponDyes(original.Current, offhand, rendered));
+        Assert.Equal(default, state.GetDrawWeaponDyes(original.Current, offhand, 77));
+        Assert.Equal(default, state.GetDrawWeaponDyes(original.Current, offhand, 0));
+        Assert.Equal(default, state.GetDrawWeaponDyes(original.Current, offhand, null));
+        Assert.Equal(default, state.GetDrawWeaponDyes(changed.Current, offhand, rendered));
+
+        Assert.True(store.Unpin(original));
+        var unpinned = state.GetCreateAppearance(original.Current, 0, out _)!;
+        Assert.Null(offhand ? unpinned.Offhand : unpinned.Mainhand);
+        Assert.Equal(default, state.GetWeaponDyes(original.Current, offhand, rendered));
+        Assert.Equal(default, state.GetDrawWeaponDyes(original.Current, offhand, rendered));
+        Assert.Equal(otherDyes, state.GetWeaponDyes(changed.Current, offhand, (ulong)otherModel));
+    }
+
+    [Theory]
+    [InlineData("legacy")]
+    [InlineData("unspecified")]
+    [InlineData("removed")]
+    [InlineData("other-player")]
+    public void AStoredColorCannotSupplyANonmatchingOrUnspecifiedWeapon(string scenario)
+    {
+        var config = new Configuration();
+        var store = Store(config);
+        var state = new ActorAppearancePersistence(() => 1, store.GetWeaponPinScope);
+        var saved = Appearance(11, 12) with
+        {
+            Mainhand = scenario switch { "unspecified" => null, "removed" => 0UL, _ => 11UL },
+        };
+        var actor = Actor(Pictomancer, saved).Current with { IsLocalPlayer = scenario != "other-player" };
+        var entry = new ActorEntry(actor.LogicalKey, actor.Name, actor.ObjectKind, actor.IsLocalPlayer, [actor]);
+        state.RecordPinAppearance(actor, saved);
+        Assert.Equal((1, 0), store.PinCurrent([entry], _ => saved));
+        if (scenario == "legacy") config.PinnedOutfitsByCharacter[1][0].WeaponClassJob = null;
+        var blue = new WeaponDyes(new(0, 0, 1), null);
+        state.RecordWeapon(actor with { ClassJob = Paladin }, false, 11, blue);
+        var expected = scenario == "other-player" ? blue : default;
+        Assert.Equal(expected, state.GetWeaponDyes(actor, false, 11));
+        Assert.Equal(expected, state.GetDrawWeaponDyes(actor, false, 11));
+        Assert.Equal(default, state.GetDrawWeaponDyes(actor, false, 0));
+    }
+
+    [Fact]
+    public void ExplicitWeaponRequestTakesPrecedenceOverThePinnedDrawColorOnlyDuringItsTransaction()
+    {
+        var store = Store(new Configuration());
+        var state = new ActorAppearancePersistence(() => 1, store.GetWeaponPinScope);
+        var saved = Appearance(11, 12);
+        var actor = Actor(Pictomancer, saved);
+        Assert.Equal((1, 0), store.PinCurrent([actor], _ => saved));
+        state.RecordWeapon(actor.Current with { ClassJob = Paladin }, false, 11, new WeaponDyes(new(0, 0, 1), null));
+        using var consumer = new OneShotAppearanceConsumerTransaction
+        {
+            GetWeaponDyes = (_, offhand, weapon) => state.GetDrawWeaponDyes(actor.Current, offhand, weapon),
+        };
+        var representation = actor.Current.RepresentationKey;
+        var owner = (nint)0x14000;
+        var request = saved with { MainhandDyes = new(new(0, 1, 0), null) };
+        var active = consumer.Begin(Guid.NewGuid(), representation, representation.ObjectIndex, owner, request);
+        Assert.Equal(request.MainhandDyes, consumer.ResolveWeaponDyes(owner, representation.ObjectIndex, 0, 11));
+        consumer.Abort(active);
+        Assert.Equal(saved.MainhandDyes, consumer.ResolveWeaponDyes(owner, representation.ObjectIndex, 0, 11));
+        Assert.Equal(default, state.GetWeaponDyes(actor.Current, false, 11));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OtherJobAndLegacyPinsCompareUsingTheGPoseCopiesOwnWeaponColors(bool legacy)
+    {
+        var config = new Configuration();
+        var store = Store(config);
+        var saved = Appearance(11, 12);
+        var original = Actor(Pictomancer, saved);
+        Assert.Equal((1, 0), store.PinCurrent([original], _ => saved));
+        if (legacy) config.PinnedOutfitsByCharacter[1][0].WeaponClassJob = null;
+        var field = Actor(legacy ? Pictomancer : Paladin, Appearance(22, 33));
+        var rendered = field.Current.CurrentAppearance! with
+        {
+            MainhandDyes = new(null, new(0, 1, 0)),
+            OffhandDyes = new(new(0, 0, 1), null),
+        };
+        var copy = field.Current with
+        {
+            RepresentationKey = new(201, 202, 203, true, 144),
+            IsLocalPlayer = false, ClassJob = 0, CurrentAppearance = rendered,
+        };
+        Assert.True(store.TryGetAppearanceForCurrentJob(field, out var queued));
+        var resolved = copy.WithLocalWeaponJob(legacy ? 999UL : field.Key.GameObjectId, 12345, field.Current.ClassJob);
+        Assert.False(resolved.IsLocalPlayer);
+        Assert.Equal(field.Current.ClassJob, resolved.LocalWeaponJob);
+        Assert.Equal(field.Current.ClassJob, resolved.ClassJob);
+        var request = queued.ForWeaponJob(resolved.ClassJob);
+        Assert.Null(request.Mainhand);
+        Assert.Null(request.Offhand);
+        Assert.Equal(default, request.MainhandDyes);
+        Assert.Equal(default, request.OffhandDyes);
+        var comparison = PinnedOutfitStore.ForPinComparison(rendered, request);
+        Assert.True(PinnedOutfitStore.AppearanceEquals(rendered, comparison));
+        Assert.True(store.TryGetAppearance(original, out var unchanged));
+        Assert.True(PinnedOutfitStore.AppearanceEquals(saved, unchanged));
     }
 
     [Fact]

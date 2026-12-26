@@ -24,6 +24,8 @@ public sealed unsafe class NativeDrawObjectInjector : IDisposable
     private readonly IDiagnosticLog diagnostics;
     private readonly ActorAppearancePersistence transitionState;
     private readonly NativeActorContinuity continuity;
+    private readonly Func<AppearanceData, float> getHeightScale;
+    internal NativeBustScale BustScale { get; }
     private readonly Dictionary<nint, Hook<EnableDrawDelegate>> enableDrawHooks = new();
     private bool disposed;
     internal Func<ushort, byte, FacewearAppearance>? ResolveFacewear { get; set; }
@@ -39,7 +41,9 @@ public sealed unsafe class NativeDrawObjectInjector : IDisposable
         IClientState clientState,
         IDiagnosticLog diagnostics,
         ActorAppearancePersistence transitionState,
-        NativeActorContinuity continuity)
+        NativeActorContinuity continuity,
+        Func<AppearanceData, float> getHeightScale,
+        Func<AppearanceData, System.Numerics.Vector3> getBustScale)
     {
         this.interop = interop;
         this.objectTable = objectTable;
@@ -47,12 +51,14 @@ public sealed unsafe class NativeDrawObjectInjector : IDisposable
         this.diagnostics = diagnostics;
         this.transitionState = transitionState;
         this.continuity = continuity;
+        this.getHeightScale = getHeightScale;
+        BustScale = new NativeBustScale(getBustScale);
         try
         {
             cutsceneActors = new NativeCutsceneActorTracker(interop, diagnostics, CaptureCopySource, continuity.Forget);
             consumerTransaction = new OneShotAppearanceConsumerTransaction(interop);
             consumerTransaction.GetWeaponDyes = (owner, offhand, weapon)
-                => transitionState.GetWeaponDyes(DescribeWeaponActor(objectTable, ResolveActor(owner), owner,
+                => transitionState.GetDrawWeaponDyes(DescribeWeaponActor(objectTable, ResolveActor(owner), owner,
                     clientState.TerritoryType), offhand, weapon);
             headInputOverride = new HumanHeadInputOverride(interop);
             createHook = interop.HookFromAddress<CreateCharacterBaseDelegate>(
@@ -234,11 +240,20 @@ public sealed unsafe class NativeDrawObjectInjector : IDisposable
         if (source is null || (source.GameObjectId != actor.GameObjectId && !sameContent))
             source = objects[native->ObjectIndex];
         var character = source is { Address: not 0 } ? (Character*)source.Address : (Character*)address;
-        return new(actor, new(native->ObjectIndex, native->GetGameObjectId().Id, native->EntityId, false, territory),
+        var snapshot = new ActorSnapshot(actor, new(native->ObjectIndex, native->GetGameObjectId().Id, native->EntityId, false, territory),
             source?.Name.ToString() ?? string.Empty, actor.ObjectKind, actor.BaseId,
             (uint)character->ModelContainer.ModelCharaId, null, null, null, character->CharacterData.ClassJob,
             character->CharacterData.Level, source is not null && source.GameObjectId == objects.LocalPlayer?.GameObjectId)
         { ContinuityKey = actor.Continuity };
+        return ResolveWeaponActor(objects, snapshot);
+    }
+
+    internal static ActorSnapshot ResolveWeaponActor(IObjectTable objects, ActorSnapshot actor)
+    {
+        if (actor.ObjectKind != Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc || objects.LocalPlayer is not { } local)
+            return actor;
+        var contentId = local.Address == 0 ? 0 : ((Character*)local.Address)->ContentId;
+        return actor.WithLocalWeaponJob(local.GameObjectId, contentId, (byte)local.ClassJob.RowId);
     }
 
     private bool TryDescribeRepresentation(
@@ -277,7 +292,7 @@ public sealed unsafe class NativeDrawObjectInjector : IDisposable
     {
         var character = (Character*)gameObject;
         var appearance = context.Appearance;
-        if (appearance.PinnedWeaponScope is not null || appearance.UsesRetainedPlayerEquipment)
+        if (appearance.CapturedWeaponJob.HasValue || appearance.PinnedWeaponScope is not null || appearance.UsesRetainedPlayerEquipment)
         {
             var current = DescribeWeaponActor(objectTable, context.Actor, (nint)gameObject, clientState.TerritoryType);
             appearance = appearance.UsesRetainedPlayerEquipment
@@ -285,6 +300,8 @@ public sealed unsafe class NativeDrawObjectInjector : IDisposable
                 : appearance.ForWeaponJob(current.ClassJob);
         }
         appearance = PrepareHeadForDraw(appearance, character->DrawData.IsHatHidden);
+        if (appearance.ExtendedHeight.HasValue)
+            appearance = appearance with { ModelScale = getHeightScale(appearance) };
         context.Appearance = appearance;
         var originalModelCharaId = character->ModelContainer.ModelCharaId;
         var originalCustomize = character->DrawData.CustomizeData.Data.ToArray();
@@ -327,7 +344,10 @@ public sealed unsafe class NativeDrawObjectInjector : IDisposable
                 context.CreateCallSucceeded,
                 consumerCompletionObserved);
             if (createSucceeded)
+            {
                 NativeModelScale.ApplyRendered(character, appearance.ModelScale);
+                BustScale.Apply(context.Representation, gameObject, (CharacterBase*)context.CreatedCharacterBaseAddress, appearance);
+            }
             return createSucceeded;
         }
         finally

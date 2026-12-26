@@ -15,7 +15,7 @@ using Xunit;
 
 namespace ActorMorpher.Tests;
 
-public sealed class CustomizeModelApplyTests
+public sealed partial class CustomizeModelApplyTests
 {
     [Theory]
     [InlineData(3)]

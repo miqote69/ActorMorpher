@@ -113,7 +113,11 @@ public sealed partial class PinnedOutfitStore
                 continue;
             }
             pins.RemoveAll(entry => entry.Matches(actor));
-            pins.Add(PinnedOutfitConfiguration.Create(actor, appearance));
+            var pin = PinnedOutfitConfiguration.Create(actor, appearance.WithoutWeaponRequest());
+            // A live capture may be from a different representation than actor.Current.
+            if (appearance.CapturedWeaponJob is { } job)
+                pin.WeaponClassJob = job;
+            pins.Add(pin);
             PinSharedEquipment(owner, pins, actor);
             pinned++;
         }
@@ -136,9 +140,24 @@ public sealed partial class PinnedOutfitStore
         return count;
     }
 
+    // Native creation leaves an unspecified hand alone. Compare against its live
+    // model and dyes without adding them to the pin or to a queued redraw.
+    internal static AppearanceData ForPinComparison(AppearanceData current, AppearanceData pin)
+        => pin.PinnedWeaponScope is null || (pin.Mainhand.HasValue && pin.Offhand.HasValue)
+            ? pin
+            : pin with
+            {
+                Mainhand = pin.Mainhand ?? current.Mainhand,
+                Offhand = pin.Offhand ?? current.Offhand,
+                MainhandDyes = pin.Mainhand.HasValue ? pin.MainhandDyes : current.MainhandDyes,
+                OffhandDyes = pin.Offhand.HasValue ? pin.OffhandDyes : current.OffhandDyes,
+            };
+
     internal static bool AppearanceEquals(AppearanceData left, AppearanceData right)
         => left.ModelCharaId == right.ModelCharaId && left.Category == right.Category
             && left.Customize.AsSpan().SequenceEqual(right.Customize.AsSpan())
+            && left.ExtendedHeight == right.ExtendedHeight
+            && left.ExtendedBust == right.ExtendedBust
             && left.CustomizeColors.AsSpan().SequenceEqual(right.CustomizeColors.AsSpan())
             && left.Equipment.AsSpan().SequenceEqual(right.Equipment.AsSpan())
             && left.ModelScale == right.ModelScale && left.Mainhand == right.Mainhand
@@ -153,6 +172,8 @@ public sealed partial class PinnedOutfitStore
         => current.Category == ModelCategory.Human && pinned.Category == ModelCategory.Human
             && current.ModelCharaId == pinned.ModelCharaId
             && current.Customize.AsSpan().SequenceEqual(pinned.Customize.AsSpan())
+            && current.ExtendedHeight == pinned.ExtendedHeight
+            && current.ExtendedBust == pinned.ExtendedBust
             && current.CustomizeColors.AsSpan().SequenceEqual(pinned.CustomizeColors.AsSpan())
             && current.ModelScale == pinned.ModelScale
             && (current.Mainhand & WeaponSelection.ModelMask) == (pinned.Mainhand & WeaponSelection.ModelMask)
@@ -219,14 +240,16 @@ public sealed partial class PinnedOutfitStore
         save();
     }
 
-    internal void UpdateEquipment(ActorEntry actor, EquipmentCopyData equipment)
+    internal void UpdateEquipment(ActorEntry actor, EquipmentCopyData equipment, byte? capturedWeaponJob = null,
+        byte? currentWeaponJob = null)
     {
         var pin = CurrentPins()?.LastOrDefault(entry => entry.Matches(actor));
         if (pin is null) return;
         var before = pin.Appearance;
         ApplyEquipmentToPin(pin, equipment);
+        var job = currentWeaponJob ?? actor.Current.ClassJob;
         if (actor.Kind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc
-            && pin.WeaponClassJob != actor.Current.ClassJob
+            && (pin.WeaponClassJob != job || capturedWeaponJob is { } captured && captured != job)
             && before is not null && pin.Appearance is { } updated)
             pin.Appearance = updated with
             {
@@ -263,23 +286,25 @@ public sealed partial class PinnedOutfitStore
     }
 
     internal void UpdateCustomize(ActorEntry actor, System.Collections.Immutable.ImmutableArray<byte> customize,
-        System.Collections.Immutable.ImmutableArray<CustomizeColorOverride> colors = default)
+        System.Collections.Immutable.ImmutableArray<CustomizeColorOverride> colors = default, int? extendedHeight = null,
+        int? extendedBust = null)
     {
         var pin = CurrentPins()?.LastOrDefault(entry => entry.Matches(actor));
         if (pin?.Appearance is not { } appearance)
             return;
-        pin.Appearance = appearance with { Customize = customize,
+        pin.Appearance = appearance with { Customize = customize, ExtendedHeight = extendedHeight, ExtendedBust = extendedBust,
             CustomizeColors = colors.IsDefault ? appearance.CustomizeColors : colors };
         save();
     }
 
-    internal void UpdateSelectedWeapon(ActorEntry actor, bool offhand, ulong weapon, WeaponDyes? dyes = null)
+    internal void UpdateSelectedWeapon(ActorEntry actor, bool offhand, ulong weapon, WeaponDyes? dyes = null,
+        byte? currentWeaponJob = null)
     {
         var pin = CurrentPins()?.LastOrDefault(entry => entry.Matches(actor));
         if (pin?.Appearance is not { } appearance)
             return;
         if (actor.Kind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc
-            && pin.WeaponClassJob != actor.Current.ClassJob)
+            && pin.WeaponClassJob != (currentWeaponJob ?? actor.Current.ClassJob))
             return;
         pin.Appearance = offhand
             ? appearance with { Offhand = weapon, OffhandDyes = dyes ?? appearance.OffhandDyes }

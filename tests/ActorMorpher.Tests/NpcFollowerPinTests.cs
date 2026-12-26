@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Immutable;
+using System.Linq;
 using System.Reflection;
 using ActorMorpher.Actors;
 using ActorMorpher.Appearance;
@@ -20,6 +21,19 @@ namespace ActorMorpher.Tests;
 
 public sealed class NpcFollowerPinTests
 {
+    [Fact]
+    public void IndividualSizeRangesFollowTheSavedFollowerAndNotItsNameOrSpawnSlot()
+    {
+        var identity = new NpcFollowerIdentity(Guid.NewGuid(), Guid.NewGuid(), 201, 0x6000000C9, 0x1234);
+        var config = new Configuration();
+        config.SetSizeRanges(42, Entry(identity, 1190, 1), false, true);
+        var next = identity with { SpawnId = Guid.NewGuid(), ObjectIndex = 203 };
+        var loaded = JsonConvert.DeserializeObject<Configuration>(JsonConvert.SerializeObject(config))!;
+        Assert.Equal((false, true), loaded.GetSizeRanges(42, Entry(next, 962, 2)));
+        Assert.Equal((false, false), loaded.GetSizeRanges(42, Entry(identity with { AppearanceId = Guid.NewGuid() }, 1190, 3)));
+        Assert.Equal((false, false), loaded.GetSizeRanges(42, Entry(identity, 1190, 4, identified: false)));
+    }
+
     [Fact]
     public void RepinnedFollowerSurvivesReloadAndFieldChangeOnlyForTheSameProfileAndPlayer()
     {
@@ -117,7 +131,8 @@ public sealed class NpcFollowerPinTests
         var framework = Stub.Create<IFramework>(member => member == "get_IsInFrameworkUpdateThread" ? true : null);
         var ipc = CreateIpc(framework, () => throw new InvalidOperationException("Unexpected legacy read"), () => rows);
 
-        var (roles, follower) = ipc.ReadForRegistry();
+        var roles = ipc.ReadForRegistry();
+        var follower = ActorRoleAssignment.FindMatch(roles, Object(child))?.Follower;
         Assert.Equal(new NpcFollowerIdentity(appearanceId, spawnId, child.ObjectIndex, child.GameObjectId, child.Address), follower);
         Assert.True(ActorRoleAssignment.FindMatch(roles, Object(parent))!.Value.BlocksEditing);
         var editable = ActorRoleAssignment.FindMatch(roles, Object(child))!.Value;
@@ -128,8 +143,8 @@ public sealed class NpcFollowerPinTests
         Assert.Null(ActorRoleAssignment.FindMatch(roles, Object(parent with { Address = 0x6780 })));
 
         rows[1] = (3, child.ObjectIndex, child.GameObjectId, child.Address, spawnId, Guid.Empty, null);
-        (roles, follower) = ipc.ReadForRegistry();
-        Assert.Null(follower);
+        roles = ipc.ReadForRegistry();
+        Assert.Null(ActorRoleAssignment.FindMatch(roles, Object(child))?.Follower);
         Assert.Equal(ActorRole.Inactive, ActorRoleAssignment.FindMatch(roles, Object(child))!.Value.Role);
         Assert.True(ActorRoleAssignment.FindMatch(roles, Object(child))!.Value.BlocksEditing);
     }
@@ -147,15 +162,64 @@ public sealed class NpcFollowerPinTests
             return (appearanceId, spawnId, 201, 0x6000000C9, 0x1234);
         }
 
-        var (roles, follower) = CreateIpc(framework, ReadLegacy, () => []).ReadForRegistry();
+        var roles = CreateIpc(framework, ReadLegacy, () => []).ReadForRegistry();
         Assert.Empty(roles);
-        Assert.Null(follower);
         Assert.Equal(0, legacyReads);
 
-        (roles, follower) = CreateIpc(framework, ReadLegacy).ReadForRegistry();
-        Assert.Empty(roles);
+        roles = CreateIpc(framework, ReadLegacy).ReadForRegistry();
+        var follower = Assert.Single(roles).Follower;
         Assert.Equal(new NpcFollowerIdentity(appearanceId, spawnId, 201, 0x6000000C9, 0x1234), follower);
         Assert.Equal(1, legacyReads);
+    }
+
+    [Fact]
+    public void TwoFollowersKeepSeparatePinsAcrossSlotSwapAndRejectStaleQueuedTargets()
+    {
+        var a = new NpcFollowerIdentity(Guid.NewGuid(), Guid.NewGuid(), 201, 101, 0x1234);
+        var b = new NpcFollowerIdentity(Guid.NewGuid(), Guid.NewGuid(), 203, 103, 0x5678);
+        static RoleRow Child(NpcFollowerIdentity id)
+            => (1, id.ObjectIndex, id.GameObjectId, id.Address, id.SpawnId, id.AppearanceId, "同行NPC");
+        RoleRow[] rows = [(2, 200, 100, 0x1111, a.SpawnId, Guid.Empty, null), Child(a),
+            (2, 202, 102, 0x2222, b.SpawnId, Guid.Empty, null), Child(b)];
+        var framework = Stub.Create<IFramework>(member => member == "get_IsInFrameworkUpdateThread" ? true : null);
+        var ipc = CreateIpc(framework, () => throw new InvalidOperationException("Unexpected legacy read"), () => rows);
+        var continuity = new NativeActorContinuity(ipc);
+        var roles = continuity.ReadActorRoles();
+        Assert.Equal(2, roles.Count(r => r.BlocksEditing));
+        foreach (var id in new[] { a, b })
+            Assert.Equal(id, ActorRoleAssignment.FindMatch(roles, Object(new(id.ObjectIndex, id.GameObjectId, id.Address)))?.Follower);
+
+        var store = new PinnedOutfitStore(new Configuration(), () => { }, () => 42);
+        var outfitA = Appearance();
+        var outfitB = outfitA with { Equipment = outfitA.Equipment.SetItem(1, 456UL) };
+        Assert.Equal((2, 0), store.PinCurrent([Entry(a, 962, 1), Entry(b, 962, 2)],
+            actor => actor.Current.NpcFollower == a ? outfitA : outfitB));
+        var movedA = b with { AppearanceId = a.AppearanceId, SpawnId = Guid.NewGuid() };
+        var movedB = a with { AppearanceId = b.AppearanceId, SpawnId = Guid.NewGuid() };
+        rows = [Child(movedB), Child(movedA)];
+        var first = Entry(movedA, 1190, 3);
+        var second = Entry(movedB, 1190, 4);
+        var actors = new[] { first, second };
+        using var registry = new ActorRegistry(null!, null!, framework, null!, continuity: continuity);
+        typeof(ActorRegistry).GetField("entries", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(registry, actors);
+        var resolver = new RegistryActorResolver(registry);
+        var discovery = new PinnedActorDiscovery();
+        long scan = 500;
+        foreach (var actor in actors)
+        {
+            Assert.Equal(actor.Key, Assert.Single(discovery.GetCandidates(actors, store.IsPinned, 0, ref scan)).Key);
+            Assert.True(resolver.TryResolve(actor.Key, actor.Current.RepresentationKey, out _));
+            Assert.True(store.TryGetAppearanceForCurrentJob(actor, out var pin));
+            Assert.Equal(actor == first ? 123UL : 456UL, pin.Equipment[1]);
+        }
+        rows[0] = (3, movedB.ObjectIndex, movedB.GameObjectId, movedB.Address, movedB.SpawnId, Guid.Empty, null);
+        Assert.False(resolver.TryResolve(second.Key, out _));
+        Assert.True(store.IsPinned(second));
+        rows[0] = Child(movedB with { SpawnId = Guid.NewGuid(), AppearanceId = Guid.NewGuid() });
+        Assert.False(resolver.TryResolve(second.Key, second.Current.RepresentationKey, out _));
+        Assert.True(resolver.TryResolve(first.Key, out _));
+        Assert.True(store.Unpin(second));
+        Assert.True(store.IsPinned(first));
     }
 
     [Fact]

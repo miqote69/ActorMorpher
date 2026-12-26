@@ -47,7 +47,8 @@ Enable Full diagnostics before testing native appearance operations. Stop after 
 - [ ] EventNpc 1025107 / Yotsuyu excludes the `atr_tls` tail insert while keeping the robe and valid lower-body geometry
 - [ ] BattleNpc 8764 / Yotsuyu cloth shades smoothly without moving triangular facets
 - [ ] Two-sided skirt and coat materials remain visible from their intended inner side
-- [ ] Left-drag rotates the static preview and mouse wheel changes zoom
+- [ ] Clicking the preview leaves it still. Left-dragging from the canvas rotates it horizontally and vertically from the first small movement and continues outside the canvas until release.
+- [ ] Scrolling the wheel over the preview scrolls the model details without changing the zoom.
 - [ ] Reset Camera restores the initial static preview framing
 - [ ] Missing or malformed optional Demihuman parts do not suppress valid parts
 - [ ] Human preview works without allocating or modifying a CharaView object

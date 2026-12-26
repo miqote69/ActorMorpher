@@ -58,9 +58,10 @@ public sealed class PreviewResourceCacheTests
     [Theory]
     [InlineData(0)] [InlineData(1)] [InlineData(2)] [InlineData(3)] [InlineData(4)]
     [InlineData(5)] [InlineData(6)] [InlineData(7)] [InlineData(8)] [InlineData(9)]
+    [InlineData(10)] [InlineData(11)]
     public void TextureKeySeparatesEveryColorInputAndPath(int field)
     {
-        var context = ModelPreviewTextureContext.Default;
+        var context = ModelPreviewTextureContext.Default with { FacePaint = 54 };
         var color = new Vector4(0.123f);
         var changed = field switch
         {
@@ -73,6 +74,8 @@ public sealed class PreviewResourceCacheTests
             6 => context with { FacePaintColor = color },
             7 => context with { FacePaint = 1 },
             8 => context with { UseMaterialHairColor = !context.UseMaterialHairColor },
+            10 => context with { LipColor = color },
+            11 => context with { FacePaint = 54 | 0x80 },
             _ => context,
         };
         var first = ModelPreviewTextureSource.TextureKey.From("a", context);

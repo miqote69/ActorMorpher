@@ -249,6 +249,8 @@ public sealed partial class PinnedOutfitStore
     private static bool CustomizeEquals(CustomizeCopyData? left, CustomizeCopyData? right)
         => ReferenceEquals(left, right) || (left is not null && right is not null
             && left.Customize.AsSpan().SequenceEqual(right.Customize.AsSpan())
+            && left.ExtendedHeight == right.ExtendedHeight
+            && left.ExtendedBust == right.ExtendedBust
             && left.CustomizeColors.AsSpan().SequenceEqual(right.CustomizeColors.AsSpan()));
 
 }

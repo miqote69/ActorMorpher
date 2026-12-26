@@ -9,7 +9,6 @@ public sealed class MtrlPreviewParser
     private const int HeaderSize = 16;
     private const int AttributeSetSize = 4;
     private const int ShaderHeaderSize = 12;
-    private const int ShaderKeySize = 8;
     private const int ConstantSize = 8;
     private const int SamplerSize = 12;
 
@@ -45,6 +44,11 @@ public sealed class MtrlPreviewParser
         var samplers = new List<MtrlPreviewSampler>();
         var constants = new List<MtrlPreviewConstant>();
         uint shaderFlags = 0;
+        var facialHair = false;
+        var lipMask = true;
+        var compatibility = false;
+        var vertexMask = false;
+        var flow = false;
         if (reader.Remaining >= ShaderHeaderSize)
         {
             var shaderValueListSize = reader.UInt16();
@@ -52,7 +56,18 @@ public sealed class MtrlPreviewParser
             var constantCount = reader.UInt16();
             var samplerCount = reader.UInt16();
             shaderFlags = reader.UInt32();
-            reader.Skip(checked(shaderKeyCount * ShaderKeySize));
+            for (var index = 0; index < shaderKeyCount; ++index)
+            {
+                var key = reader.UInt32();
+                var value = reader.UInt32();
+                facialHair |= key == 0x24826489 && value == 0x6E5B8F10;
+                compatibility |= key == 0xB616DC5A && value == 0x600EF9DF;
+                vertexMask |= key == 0xF52CCF05 && value == 0xA7D2FF60;
+                flow |= key == 0x40D1481E && value == 0x71ADA939;
+                // The default face and explicit PART_FACE use normal alpha for lips.
+                if ((key == 0x380CAED0 && value != 0xF5673524) || compatibility)
+                    lipMask = false;
+            }
             var constantHeaders = new (uint Id, ushort Offset, ushort Size)[constantCount];
             for (var index = 0; index < constantHeaders.Length; ++index)
                 constantHeaders[index] = (reader.UInt32(), reader.UInt16(), reader.UInt16());
@@ -93,6 +108,12 @@ public sealed class MtrlPreviewParser
             ReadDiffuseRows(dataSet))
         {
             ShaderFlags = shaderFlags,
+            UsesFacialFeatureColor = facialHair,
+            UsesLipMask = lipMask,
+            UsesCompatibility = compatibility,
+            UsesVertexMask = vertexMask,
+            UsesFlow = flow,
+            EquipmentRows = ReadEquipmentRows(dataSet, shaderPackage),
         };
     }
 
@@ -176,6 +197,34 @@ public sealed class MtrlPreviewParser
         return rows;
     }
 
+    private static EquipmentRow[] ReadEquipmentRows(byte[] data, string shader)
+    {
+        // Reflection uses its catchlight directly, even if the MTRL also contains a table.
+        if (data.Length < 16 * 32 || shader.ToLowerInvariant() is not ("characterlegacy.shpk" or "character.shpk"
+            or "characterglass.shpk" or "characterinc.shpk" or "characterscroll.shpk"
+            or "charactertransparency.shpk" or "characterstockings.shpk"))
+            return [];
+
+        var full = data.Length >= 32 * 64;
+        var stride = full ? 64 : 32;
+        var rows = new EquipmentRow[full ? 32 : 16];
+        for (var i = 0; i < rows.Length; i++)
+        {
+            var row = data.AsSpan(i * stride, stride);
+            var specular = new Vector3(ReadHalf(row[8..]), ReadHalf(row[10..]), ReadHalf(row[12..]));
+            rows[i] = full
+                ? new(specular, ReadHalf(row[14..]), ReadHalf(row[6..]), ReadHalf(row[32..]), ReadHalf(row[36..]))
+                {
+                    Tile = new((int)(ReadHalf(row[50..]) * 64), ReadHalf(row[52..]),
+                        (int)ReadHalf(row[54..]), ReadHalf(row[42..])),
+                    Matrix = new(ReadHalf(row[56..]), ReadHalf(row[58..]), ReadHalf(row[60..]), ReadHalf(row[62..])),
+                    Scroll = new(ReadHalf(row[16..]), ReadHalf(row[18..]), ReadHalf(row[20..]), ReadHalf(row[46..])),
+                }
+                : new(specular, ReadHalf(row[6..]), ReadHalf(row[14..]), 0, 0);
+        }
+        return rows;
+    }
+
     private static float ReadHalf(ReadOnlySpan<byte> data)
         => (float)BitConverter.UInt16BitsToHalf(BinaryPrimitives.ReadUInt16LittleEndian(data));
 
@@ -219,11 +268,22 @@ public sealed record MtrlPreviewData(
     IReadOnlyList<Vector3> DiffuseRows)
 {
     public uint ShaderFlags { get; init; }
+    internal bool UsesFacialFeatureColor { get; init; }
+    internal bool UsesLipMask { get; init; } = true;
+    internal bool UsesCompatibility { get; init; }
+    internal bool UsesVertexMask { get; init; }
+    internal bool UsesFlow { get; init; }
+    internal EquipmentRow[] EquipmentRows { get; init; } = [];
     public bool ShowBackfaces => (ShaderFlags & 0x1u) == 0;
 
     public string? FindTexture(uint samplerId, params string[] suffixes)
         => Samplers.FirstOrDefault(sampler => sampler.SamplerId == samplerId)?.TexturePath
-            ?? TexturePaths.FirstOrDefault(path => suffixes.Any(suffix => path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)));
+            ?? TexturePaths.FirstOrDefault(path => suffixes.Any(suffix => path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                && !Samplers.Any(s => s.TexturePath.Equals(path, StringComparison.OrdinalIgnoreCase)));
+
+    internal float Scalar(uint id, float fallback)
+        => Constants.FirstOrDefault(c => c.ConstantId == id)?.Values is { Count: > 0 } values
+            && float.IsFinite(values[0]) ? values[0] : fallback;
 
     public bool TryGetConstantVector3(uint constantId, out Vector3 value)
     {
@@ -239,5 +299,11 @@ public sealed record MtrlPreviewData(
 }
 
 public sealed record MtrlPreviewSampler(uint SamplerId, string TexturePath);
+internal readonly record struct EquipmentRow(Vector3 Specular, float Strength, float Gloss, float Roughness, float Metalness)
+{
+    internal Vector4 Tile { get; init; } // tile index, influence, sphere index, sphere strength
+    internal Vector4 Matrix { get; init; }
+    internal Vector4 Scroll { get; init; } // emissive, effect selector
+}
 public sealed record MtrlPreviewConstant(uint ConstantId, IReadOnlyList<float> Values);
 public readonly record struct MtrlPreviewDyeRow(ushort Template, byte Channel, bool DiffuseColor);

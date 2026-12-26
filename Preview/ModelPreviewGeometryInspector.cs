@@ -7,7 +7,7 @@ public sealed class ModelPreviewGeometryInspector
     public ModelPreviewGeometryInspector(Func<string, ModelFileGeometry?> loadGeometry)
         => this.loadGeometry = loadGeometry;
 
-    public ModelPreviewGeometryReport Inspect(ModelPreviewAssetReport assets)
+    public ModelPreviewGeometryReport Inspect(ModelPreviewAssetReport assets, CancellationToken token = default)
     {
         var candidates = assets.Assets
             .Where(static asset => asset.Kind == ModelPreviewAssetKind.Model && asset.IsPresent && asset.Path is not null)
@@ -18,6 +18,7 @@ public sealed class ModelPreviewGeometryInspector
         var parts = new List<ModelPreviewGeometryPart>(candidates.Length);
         foreach (var asset in candidates)
         {
+            token.ThrowIfCancellationRequested();
             try
             {
                 var geometry = loadGeometry(asset.Path!);
@@ -33,7 +34,7 @@ public sealed class ModelPreviewGeometryInspector
                 }
                 parts.Add(new(asset.Label, asset.Path!, ModelPreviewGeometryPartState.Ready, geometry, null));
             }
-            catch (Exception exception)
+            catch (Exception exception) when (!token.IsCancellationRequested)
             {
                 parts.Add(new(asset.Label, asset.Path!, ModelPreviewGeometryPartState.Failed, null, exception.GetType().Name));
             }

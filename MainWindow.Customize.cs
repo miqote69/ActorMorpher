@@ -9,6 +9,7 @@ public sealed partial class MainWindow
 {
     private CustomizeEditState? customizeDraft;
     private int customizeCategory;
+    private int customizeColorIndex = 8;
     private int customizeColorMode;
     private string customizeStatus = string.Empty;
     private Guid? customizeOperation;
@@ -55,7 +56,8 @@ public sealed partial class MainWindow
             customizeDraft = null;
             return;
         }
-        var draft = new CustomizeEditState(current, applied.Customize, applied.CustomizeColors);
+        var draft = new CustomizeEditState(current, applied.Customize, applied.CustomizeColors, null,
+            applied.ExtendedHeight, applied.ExtendedBust);
         if (pending is not null && CustomizeCopyData.TryCreate(pending.CreateAppearance(applied), out var data))
             draft.Paste(data);
         customizeDraft = draft;
@@ -67,7 +69,7 @@ public sealed partial class MainWindow
             customizeDraft = null;
     }
 
-    private void DrawCustomizeEditor(ActorSnapshot current)
+    private void DrawCustomizeEditor(ActorEntry actor, ActorSnapshot current)
     {
         if (customizeDraft is null || !customizeDraft.Matches(current))
         {
@@ -91,24 +93,40 @@ public sealed partial class MainWindow
         }
         CustomizeEditor.DrawCategories(ref customizeCategory, key => T(key));
         DrawCustomizeCopyActions(current, true);
-        if (customizeCategory is 2 or 3)
-        {
-            ImGui.SetNextItemWidth(Math.Min(250, ImGui.GetContentRegionAvail().X * 0.6f));
-            ImGui.Combo($"{T(TextKey.CustomizeColorMode)}##customize-color-mode", ref customizeColorMode,
-                new[] { T(TextKey.CustomizeGamePalette), T(TextKey.FreeColor) }, 2);
-            if (customizeColorMode == 1)
-                customizeDraft.UpdateRenderedColors(plugin.CaptureCustomizeColors(current));
-        }
+        if (customizeCategory == 3 && customizeColorMode == 1)
+            customizeDraft.UpdateRenderedColors(plugin.CaptureCustomizeColors(current));
         var before = customizeDraft.Revision;
         customizeDraft.BeginFieldChanges();
+        if (customizeCategory == 2)
+            CustomizeEditor.DrawHairHeader(customizeDraft, plugin.CustomizeCatalog, key => T(key));
         var footerWidth = ImGui.GetContentRegionAvail().X;
-        var hintWidth = Math.Max(1, footerWidth - 120 - ImGui.GetStyle().ItemSpacing.X);
-        var footer = 18f + Math.Max(34, ImGui.CalcTextSize(T(TextKey.CustomizeRealtimeHint), false, hintWidth).Y)
+        var resetWidth = Math.Max(100, ImGui.CalcTextSize(T(TextKey.CustomizeReset)).X + ImGui.GetFrameHeight() + 24);
+        var hintWidth = Math.Max(1, footerWidth - resetWidth - 24);
+        var hintHeight = ImGui.CalcTextSize(T(TextKey.CustomizeRealtimeHint), false, hintWidth).Y;
+        var footer = 3 * ImGui.GetStyle().ItemSpacing.Y + 2 + Math.Max(34, hintHeight)
             + (!string.IsNullOrEmpty(customizeStatus)
                 ? ImGui.CalcTextSize(customizeStatus, false, Math.Max(1, footerWidth)).Y + ImGui.GetStyle().ItemSpacing.Y : 0);
-        if (ImGui.BeginChild("##customize-scroll", new Vector2(0, -footer), false, ImGuiWindowFlags.AlwaysVerticalScrollbar))
+        var colors = customizeCategory == 3;
+        if (colors)
+            ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(ImGui.GetStyle().ItemSpacing.X + 2, 0));
+        // Reserve the scrollbar width so resizing the grid cannot toggle the scrollbar each frame.
+        var visible = ImGui.BeginChild($"##customize-scroll-{customizeCategory}", new Vector2(0, -footer), false,
+            ImGuiWindowFlags.AlwaysVerticalScrollbar | (colors ? ImGuiWindowFlags.AlwaysUseWindowPadding : ImGuiWindowFlags.None));
+        if (colors) ImGui.PopStyleVar();
+        if (visible)
+        {
+            var owner = plugin.PlateOwner;
+            var ranges = customizeCategory == 0 ? plugin.Configuration.GetSizeRanges(owner, actor) : default;
+            var (extended, extendedBust) = ranges;
             CustomizeEditor.DrawFields(customizeDraft, plugin.CustomizeCatalog, customizeCategory, key => T(key),
-                icon => plugin.TryGetIconTexture(icon, out var wrap) ? wrap!.Handle : null, customizeColorMode == 1);
+                icon => plugin.TryGetIconTexture(icon, out var wrap) ? wrap!.Handle : null,
+                ref extended, ref extendedBust, ref customizeColorIndex, ref customizeColorMode);
+            if (ranges != (extended, extendedBust))
+            {
+                plugin.Configuration.SetSizeRanges(owner, actor, extended, extendedBust);
+                plugin.Save();
+            }
+        }
         ImGui.EndChild();
         if (customizeDraft.Revision != before)
             SubmitCustomizeEdit(current, customizeDraft.GetFieldChangeMasks(), customizeDraft.ColorChangeMask);
@@ -117,15 +135,19 @@ public sealed partial class MainWindow
         ImGui.PushStyleColor(ImGuiCol.Button, Vector4.Zero);
         ImGui.PushID("customize-reset");
         var reset = Dalamud.Interface.Components.ImGuiComponents.IconButtonWithText(Dalamud.Interface.FontAwesomeIcon.Undo,
-            T(TextKey.CustomizeReset), new Vector2(120, 34));
+            T(TextKey.CustomizeReset), new Vector2(resetWidth, 34));
         ImGui.PopID();
         if (reset)
         {
+            CustomizeEditor.ClearHexInput();
             customizeDraft.Reset();
             SubmitCustomizeEdit(current);
         }
         ImGui.PopStyleColor();
-        ImGui.SameLine();
+        var edge = ImGui.GetItemRectMax();
+        ImGui.GetWindowDrawList().AddLine(edge + new Vector2(8, -25), edge + new Vector2(8, -9), ImGui.GetColorU32(ImGuiCol.Separator));
+        ImGui.SameLine(0, 24);
+        ImGui.SetCursorPosY(ImGui.GetCursorPosY() + Math.Max(0, (34 - hintHeight) / 2));
         ImGui.PushTextWrapPos();
         ImGui.TextDisabled(T(TextKey.CustomizeRealtimeHint));
         ImGui.PopTextWrapPos();
@@ -139,6 +161,9 @@ public sealed partial class MainWindow
         ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.16f, 0.17f, 0.18f, 0.95f));
         ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.23f, 0.24f, 0.25f, 0.95f));
         ImGui.PushStyleColor(ImGuiCol.ButtonActive, new Vector4(0.30f, 0.31f, 0.32f, 0.95f));
+        var width = ImGui.GetContentRegionAvail().X;
+        var origin = ImGui.GetCursorScreenPos().X;
+        var spacing = ImGui.GetStyle().ItemSpacing.X;
         ImGui.BeginDisabled(!human);
         if (ImGui.Button($"{T(TextKey.CustomizeCopy)}###customize-copy"))
         {
@@ -151,10 +176,12 @@ public sealed partial class MainWindow
             else customizeStatus = T(TextKey.CustomizeCopyFailed);
         }
         ImGui.EndDisabled();
-        ImGui.SameLine();
+        if (ImGui.GetItemRectMax().X - origin + spacing + ImGui.CalcTextSize(T(TextKey.CustomizePaste)).X + 20 <= width)
+            ImGui.SameLine();
         ImGui.BeginDisabled(!human || customizeCopy is null);
         if (ImGui.Button($"{T(TextKey.CustomizePaste)}###customize-paste"))
         {
+            CustomizeEditor.ClearHexInput();
             var requestId = Guid.NewGuid();
             customizeOperation = requestId;
             customizeSucceeded = null;
@@ -165,10 +192,16 @@ public sealed partial class MainWindow
             ImGui.SetTooltip(T(TextKey.CustomizeCopySource, customizeCopySource));
         ImGui.PopStyleColor(3);
         ImGui.PopStyleVar(2);
+        var hint = T(TextKey.CustomizeCopyHint);
+        if (ImGui.GetItemRectMax().X - origin + spacing + ImGui.CalcTextSize(hint).X <= width)
+        {
+            ImGui.SameLine();
+            ImGui.AlignTextToFramePadding();
+        }
         ImGui.PushTextWrapPos();
-        ImGui.TextDisabled(T(TextKey.CustomizeCopyHint));
+        ImGui.TextDisabled(hint);
         ImGui.PopTextWrapPos();
-        ImGui.Spacing();
+        ImGui.Separator();
     }
 
     private void SubmitCustomizeEdit(ActorSnapshot current, System.Collections.Immutable.ImmutableArray<byte> customizeMasks = default,

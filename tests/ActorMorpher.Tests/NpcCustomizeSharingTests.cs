@@ -16,6 +16,53 @@ public sealed class NpcCustomizeSharingTests
         => kind == Group.Kind && Group.BaseIds.Contains(id) ? Group : null;
 
     [Fact]
+    public void BustExtensionSharesWithoutChangingTheHeightOrOutfitOfTheSameNpc()
+    {
+        var config = new Configuration();
+        var store = new PinnedOutfitStore(config, () => { }, () => 1, Resolve);
+        var source = Actor(100, 1);
+        var target = Actor(101, 2);
+        var original = Appearance(1, 20);
+        var first = original with { Customize = original.Customize.SetItem(3, 100).SetItem(23, 0),
+            ExtendedHeight = 140, ExtendedBust = -30 };
+        store.PinCurrent([source], _ => first);
+        Assert.True(CustomizeCopyData.TryCreate(first, out var initial));
+        Assert.True(store.ShareNpcCustomize(source, initial));
+        Assert.True(CustomizeCopyData.TryCreate(first with { ExtendedBust = -31 }, out var changed));
+        Assert.True(store.ShareNpcCustomize(source, changed));
+        var restored = new PinnedOutfitStore(RoundTrip(config), () => { }, () => 1, Resolve);
+        Assert.True(restored.TryGetSharedNpcCustomize(target, out var shared));
+        var current = initial.ApplyTo(Appearance(1, 30) with { ModelScale = 1.7f });
+        var applied = shared.ApplyTo(current);
+        Assert.Equal(-31, applied.ExtendedBust);
+        Assert.True(Plugin.CanApplySharedCustomizeDirectly(current, applied));
+        Assert.Equal(current, applied with { ExtendedBust = -30, Customize = current.Customize, CustomizeColors = current.CustomizeColors });
+    }
+
+    [Fact]
+    public void HeightExtensionSharesChangesAtTheSameEndpointAcrossNpcIdsAndReload()
+    {
+        var config = new Configuration();
+        var store = new PinnedOutfitStore(config, () => { }, () => 1, Resolve);
+        var source = Actor(100, 1);
+        var target = Actor(101, 2);
+        var first = Appearance(2, 20) with { Customize = Appearance(2, 20).Customize.SetItem(3, 100), ExtendedHeight = 140 };
+        store.PinCurrent([source], _ => first);
+        Assert.True(CustomizeCopyData.TryCreate(first, out var initial));
+        Assert.True(store.ShareNpcCustomize(source, initial));
+        Assert.True(CustomizeCopyData.TryCreate(first with { ExtendedHeight = 141 }, out var changed));
+        Assert.True(store.ShareNpcCustomize(source, changed));
+        var loaded = JsonConvert.DeserializeObject<Configuration>(JsonConvert.SerializeObject(config))!;
+        var restored = new PinnedOutfitStore(loaded, () => { }, () => 1, Resolve);
+        Assert.True(restored.TryGetSharedNpcCustomize(target, out var shared));
+        var current = initial.ApplyTo(Appearance(3, 30) with { ModelScale = 1.7f });
+        var applied = shared.ApplyTo(current);
+        Assert.Equal(141, applied.ExtendedHeight);
+        Assert.True(Plugin.CanApplySharedCustomizeDirectly(current, applied));
+        Assert.Equal(current, applied with { ExtendedHeight = 140, Customize = current.Customize, CustomizeColors = current.CustomizeColors });
+    }
+
+    [Fact]
     public void CustomizeEditSharesOnlyCustomizeAndColorsWithoutCreatingEquipmentSharingOrPins()
     {
         var config = new Configuration();

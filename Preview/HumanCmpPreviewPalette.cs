@@ -13,6 +13,8 @@ public static class HumanCmpPreviewPalette
     private const int HairColorSize = 8;
     private const int HighlightParametersOffset = 1_024;
     private const int EyeParametersOffset = 0;
+    private const int LipDarkParametersOffset = 2_048;
+    private const int LipLightParametersOffset = 4_096;
     private const int FacePaintDarkParametersOffset = 2_560;
     private const int FacialFeatureParametersOffset = 3_072;
     private const int FacePaintLightParametersOffset = 4_608;
@@ -73,6 +75,10 @@ public static class HumanCmpPreviewPalette
 
     public static bool TryGetFacialFeatureColor(byte[] data, byte colorIndex, out Vector4 color)
         => TryGetSharedColor(data, FacialFeatureParametersOffset, colorIndex, out color);
+
+    public static bool TryGetLipColor(byte[] data, byte packedColorIndex, out Vector4 color)
+        => TryGetSharedColor(data, (packedColorIndex & 0x80) == 0 ? LipDarkParametersOffset : LipLightParametersOffset,
+            (byte)(packedColorIndex & 0x7F), out color);
 
     public static bool TryGetFacePaintColor(byte[] data, byte packedColorIndex, out Vector4 color)
     {

@@ -4,6 +4,7 @@ using System.Numerics;
 using ActorMorpher.Actors;
 using ActorMorpher.Appearance;
 using ActorMorpher.BulkOutfit;
+using ActorMorpher.Customization;
 using Dalamud.Game.ClientState.Objects.Enums;
 using Xunit;
 
@@ -11,6 +12,163 @@ namespace ActorMorpher.Tests;
 
 public sealed class CustomizeEditStateTests
 {
+    [Theory]
+    [InlineData(-100, 0)]
+    [InlineData(-1, 0)]
+    [InlineData(0, 0)]
+    [InlineData(100, 100)]
+    [InlineData(101, 100)]
+    [InlineData(200, 100)]
+    public void BustExtensionFollowsAllThreeBodySpecificSlopes(int bust, int native)
+    {
+        const int offset = 0x2C800 + 37 * 56 + 32;
+        var cmp = new byte[offset + 24];
+        System.Buffer.BlockCopy(new[] { .92f, .8f, .816f, 1.08f, 1.2f, 1.184f }, 0, cmp, offset, 24);
+        var draft = new CustomizeEditState(Actor(), Appearance().Customize.SetItem(2, 4).SetItem(4, 8).SetItem(23, 255));
+        draft.SetBust(bust);
+        Assert.Equal(native, draft.GetValue(23));
+        Assert.Equal(bust, draft.Bust);
+        Assert.Equal(bust != native, draft.ExtendedBust.HasValue);
+        var actual = CustomizeCatalog.BustScale(cmp, draft.ToCustomize().AsSpan(), bust);
+        Assert.Equal(.92 + .0016 * bust, actual.X, 6);
+        Assert.Equal(.8 + .004 * bust, actual.Y, 6);
+        Assert.Equal(.816 + .00368 * bust, actual.Z, 6);
+        draft.Reset();
+        Assert.Null(draft.ExtendedBust);
+        Assert.Equal(255, draft.Bust);
+    }
+
+    [Fact]
+    public void BustExtensionMergesWithHeightEditsAndClearsAtUnchangedEndpoint()
+    {
+        var original = Appearance() with { Customize = Appearance().Customize.SetItem(23, 100) };
+        var draft = new CustomizeEditState(Actor(), original.Customize);
+        CustomizeLiveRequest Request() => new(System.Guid.NewGuid(), draft.Actor, draft.Representation,
+            draft.ToCustomize(), draft.ToColorOverrides(), draft.GetFieldChangeMasks(), draft.ColorChangeMask,
+            draft.ExtendedHeight, draft.ExtendedBust);
+        var queue = new CustomizeLiveApplyQueue();
+        draft.SetBust(150);
+        Assert.False(Request().CanApplyColorsDirectly(original));
+        queue.Submit(Request(), _ => true, _ => false);
+        draft.BeginFieldChanges();
+        draft.SetHeight(-50);
+        queue.Submit(Request(), _ => true, _ => false);
+        var combined = queue.GetLatest(draft.Actor, draft.Representation)!.CreateAppearance(original);
+        Assert.Equal(150, combined.ExtendedBust);
+        Assert.Equal(-50, combined.ExtendedHeight);
+        Assert.Equal(original.ModelScale, combined.ModelScale);
+        Assert.Equal(original.ColoredEquipment, combined.ColoredEquipment);
+        Assert.Equal(original.Mainhand, combined.Mainhand);
+        draft.BeginFieldChanges();
+        draft.SetBust(100);
+        var cleared = Request().CreateAppearance(combined);
+        Assert.False(Request().CanApplyColorsDirectly(combined));
+        Assert.True(CustomizeLiveRequest.CanApplyCustomizeDirectly(combined, cleared));
+        Assert.False(PinnedOutfitStore.CanMaintainWithOutfit(combined, cleared));
+        Assert.Null(cleared.ExtendedBust);
+        Assert.Equal(-50, cleared.ExtendedHeight);
+    }
+
+    [Theory]
+    [InlineData(-100, 0)]
+    [InlineData(-1, 0)]
+    [InlineData(0, 0)]
+    [InlineData(100, 100)]
+    [InlineData(101, 100)]
+    [InlineData(200, 100)]
+    public void HeightExtensionKeepsTheNativeEndpointAndBodySpecificStep(int height, int native)
+    {
+        const int offset = 0x2C800 + 36 * 56 + 16; // Tribe 7, body 4, female.
+        var cmp = new byte[offset + 8];
+        System.BitConverter.GetBytes(.68f).CopyTo(cmp, offset);
+        System.BitConverter.GetBytes(.72f).CopyTo(cmp, offset + 4);
+        var original = Appearance();
+        var draft = new CustomizeEditState(Actor(), original.Customize.SetItem(2, 4).SetItem(4, 7).SetItem(3, 255));
+        Assert.Equal(255, draft.Height);
+        draft.SetHeight(height);
+        var desired = draft.CreateAppearance(original);
+        Assert.Equal(native, desired.Customize[3]);
+        Assert.Equal(height, draft.Height);
+        Assert.Equal(height != native, desired.ExtendedHeight.HasValue);
+        var scale = CustomizeCatalog.HeightScale(cmp, desired.Customize.AsSpan(), height, desired.ModelScale!.Value);
+        Assert.Equal(1.2 * (.68 + .0004 * height), scale * (.68 + .0004 * native), 6);
+        draft.Reset();
+        Assert.Null(draft.ExtendedHeight);
+        Assert.Equal(255, draft.Height);
+    }
+
+    [Fact]
+    public void HeightExtensionSurvivesQueuedEditsAndReturnsToTheSameNativeEndpointWithoutRedraw()
+    {
+        var original = Appearance() with { Customize = Appearance().Customize.SetItem(3, 100) };
+        var draft = new CustomizeEditState(Actor(), original.Customize);
+        CustomizeLiveRequest Request() => new(System.Guid.NewGuid(), draft.Actor, draft.Representation,
+            draft.ToCustomize(), draft.ToColorOverrides(), draft.GetFieldChangeMasks(), draft.ColorChangeMask, draft.ExtendedHeight);
+        var queue = new CustomizeLiveApplyQueue();
+        draft.SetHeight(125);
+        queue.Submit(Request(), _ => true, _ => false);
+        draft.BeginFieldChanges();
+        draft.SetValue(6, 8);
+        queue.Submit(Request(), _ => true, _ => false);
+        var applied = queue.GetLatest(draft.Actor, draft.Representation)!.CreateAppearance(original);
+        Assert.Equal(125, applied.ExtendedHeight);
+        Assert.Equal(8, applied.Customize[6]);
+        Assert.Equal(original.ColoredEquipment, applied.ColoredEquipment);
+        Assert.Equal(original.Mainhand, applied.Mainhand);
+        draft.BeginFieldChanges();
+        draft.SetHeight(126);
+        Assert.False(Request().CanApplyColorsDirectly(applied));
+        var taller = Request().CreateAppearance(applied);
+        Assert.True(CustomizeLiveRequest.CanApplyCustomizeDirectly(applied, taller));
+        Assert.False(PinnedOutfitStore.CanMaintainWithOutfit(applied, taller));
+        draft.SetHeight(100);
+        Assert.False(Request().CanApplyColorsDirectly(taller));
+        Assert.Null(Request().CreateAppearance(taller).ExtendedHeight);
+    }
+
+    [Fact]
+    public void HeightExtensionRoundTripsThroughPinsAndCopyWithoutCompoundingTheRenderedScale()
+    {
+        var actor = Actor();
+        var entry = new ActorEntry(actor.LogicalKey, actor.Name, actor.ObjectKind, false, [actor]);
+        var config = new Configuration();
+        Assert.Equal((false, false), config.GetSizeRanges(1, entry));
+        var store = new PinnedOutfitStore(config, () => { }, () => 1);
+        var original = Appearance();
+        store.PinCurrent([entry], _ => original);
+        var draft = new ActorAppearancePersistence().CreateCustomizeDraft(actor, original);
+        draft.SetHeight(-50);
+        draft.SetBust(180);
+        config.SetSizeRanges(1, entry, true, true);
+        store.UpdateCustomize(entry, draft.ToCustomize(), draft.ToColorOverrides(), draft.ExtendedHeight, draft.ExtendedBust);
+        config.SetSizeRanges(1, entry, false, false);
+        var loaded = Newtonsoft.Json.JsonConvert.DeserializeObject<Configuration>(
+            Newtonsoft.Json.JsonConvert.SerializeObject(config))!;
+        var restored = new PinnedOutfitStore(loaded, () => { }, () => 1);
+        Assert.Equal((false, false), loaded.GetSizeRanges(1, entry));
+        Assert.True(restored.TryGetAppearance(entry, out var pinned));
+        Assert.Equal(-50, pinned.ExtendedHeight);
+        Assert.Equal(180, pinned.ExtendedBust);
+        var raw = actor with { CurrentAppearance = pinned with { ModelScale = 1.15f, ExtendedHeight = null, ExtendedBust = null } };
+        var refreshed = ActorRegistry.MergeManagedAppearance(raw, pinned);
+        var captured = ActorRegistry.DescribeRenderedAppearance(refreshed, raw)!;
+        Assert.True(PinnedOutfitStore.AppearanceEquals(pinned, captured));
+        Assert.Equal(original.ModelScale, captured.ModelScale);
+        Assert.True(CustomizeCopyData.TryCreate(captured, out var copy));
+        var destination = original with { ModelScale = 1.6f };
+        var target = new ActorAppearancePersistence().CreateCustomizeDraft(actor, destination);
+        target.Paste(copy);
+        Assert.Equal(-50, target.Height);
+        Assert.Equal(180, target.Bust);
+        Assert.Equal(1.6f, target.CreateAppearance(destination).ModelScale);
+        var reopened = new ActorAppearancePersistence().CreateCustomizeDraft(actor, captured);
+        reopened.SetHeight(0);
+        reopened.SetBust(100);
+        reopened.Reset();
+        Assert.Equal(-50, reopened.Height);
+        Assert.Equal(180, reopened.Bust);
+    }
+
     [Fact]
     public void ObservingRenderedColorsDoesNotCreateAnEditOrAnOverride()
     {

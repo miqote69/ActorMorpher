@@ -45,6 +45,7 @@ public sealed class SoftwareModelPreviewSceneBuilder
         var meshIndex = 0;
         foreach (var model in models)
         {
+            var lowerBody = model.SourcePath?.EndsWith("_dwn.mdl", StringComparison.OrdinalIgnoreCase) == true;
             foreach (var mesh in model.Meshes)
             {
                 var color = GetMeshColor(mesh.MaterialPath, meshIndex++);
@@ -74,7 +75,19 @@ public sealed class SoftwareModelPreviewSceneBuilder
                         mesh.MaterialPath,
                         materialShowsBackfaces,
                         materialIsBodySkin,
-                        materialIsLowerBodyEquipment));
+                        materialIsLowerBodyEquipment,
+                        first.Color,
+                        second.Color,
+                        third.Color,
+                        first.UV2,
+                        second.UV2,
+                        third.UV2)
+                    {
+                        IsLowerBodySkin = lowerBody && materialIsBodySkin,
+                        FirstHairFlow = first.HairFlow,
+                        SecondHairFlow = second.HairFlow,
+                        ThirdHairFlow = third.HairFlow,
+                    });
                 }
             }
         }
