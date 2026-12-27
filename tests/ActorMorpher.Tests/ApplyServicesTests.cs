@@ -730,6 +730,58 @@ public sealed class ApplyServicesTests
     }
 
     [Fact]
+    public void EquipmentRestoreAfterCustomizeOnlyKeepsTheEditAndItsOriginalOnTheNextDraw()
+    {
+        var state = new ActorAppearancePersistence();
+        var actor = Snapshot(1);
+        var game = HumanAppearance(1, 1, 1.0f) with
+            { Mainhand = 11, Offhand = 0, HatVisible = true, VisorToggled = false };
+        var draft = state.CreateCustomizeDraft(actor, game);
+        state.RememberOriginalCustomize(draft);
+        draft.SetValue(10, 77);
+        draft.SetColor(5, new(.2f, .4f, .6f));
+        var edited = game with { Customize = draft.ToCustomize(), CustomizeColors = draft.ToColorOverrides() };
+        state.RecordModel(actor, edited);
+        Assert.False(state.Outfits.TryGet(actor.LogicalKey, out _));
+        var armor = EquipmentDisplayFormatting.CreateHumanOutfit(game)!;
+        using var service = new BulkOutfitService(new FakeResolver(actor),
+            new FakeOutfitMemory(new() { [actor.LogicalKey] = armor }), new FakeContext(), state.Outfits,
+            NullDiagnosticLog.Instance);
+        Assert.True(service.TryResolveOriginalOutfit(actor, null, out var original));
+        service.ForgetOverride(actor.LogicalKey);
+        state.RestoreEquipment(actor, EquipmentCopyData.FromOutfit(original, game.Mainhand, game.Offhand,
+            game.MainhandDyes, game.OffhandDyes));
+
+        var nextDraw = state.GetCreateAppearance(actor, 0, out var outfitOnly)!;
+        Assert.False(outfitOnly);
+        Assert.Equal(edited.Customize, nextDraw.Customize);
+        Assert.Equal(edited.CustomizeColors, nextDraw.CustomizeColors);
+        Assert.Equal(game.Customize, state.CreateCustomizeDraft(actor, nextDraw).Original);
+        Assert.Equal(game.Mainhand, nextDraw.Mainhand);
+        Assert.Equal(game.Offhand, nextDraw.Offhand);
+        Assert.False(state.Outfits.TryGet(actor.LogicalKey, out _));
+    }
+
+    [Fact]
+    public void EquipmentRestoreUsesRecordedArmorOrGameDataAndNeverRenderedGearAsTheOriginal()
+    {
+        var actor = Snapshot(1);
+        var recorded = Outfit(1);
+        var game = Outfit(2) with { HatVisible = false };
+        var memory = new FakeOutfitMemory(new() { [actor.LogicalKey] = game });
+        memory.Rendered[actor.LogicalKey] = Outfit(3);
+        using var service = new BulkOutfitService(new FakeResolver(actor), memory,
+            new FakeContext(), new OutfitOverrideStore(), NullDiagnosticLog.Instance);
+        Assert.True(service.TryResolveOriginalOutfit(actor, null, out var fromGame));
+        Assert.Same(game, fromGame);
+        memory.CaptureUnavailable = true;
+        Assert.True(service.TryResolveOriginalOutfit(actor, recorded, out var fromRecord));
+        Assert.Same(recorded, fromRecord);
+        Assert.False(service.TryResolveOriginalOutfit(actor, null, out _));
+        Assert.Equal(0, memory.RenderedCaptureCount);
+    }
+
+    [Fact]
     public void ActorRestoreKeepsTheGamesCurrentHeadSettingsAfterAnEquipmentChange()
     {
         var actor = Snapshot(1);

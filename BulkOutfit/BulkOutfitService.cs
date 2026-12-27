@@ -44,6 +44,7 @@ public sealed class BulkOutfitService : IDisposable
     {
         this.resolver = resolver;
         this.memory = memory;
+        ApplyOriginalOutfit = memory.TryApply;
         this.context = context;
         this.store = store;
         this.diagnostics = diagnostics;
@@ -57,6 +58,7 @@ public sealed class BulkOutfitService : IDisposable
     public string LastStatus { get; private set; } = string.Empty;
     public event Action<LogicalActorKey, BulkOperationType, OutfitData?, bool>? ActorOperationCompleted;
     internal Func<LogicalActorKey, bool>? RestoreWithGameHeadSettings { get; set; }
+    internal Func<ActorSnapshot, OutfitData, bool> ApplyOriginalOutfit { get; set; }
 
     internal bool TryResolveOperationActor(LogicalActorKey key, out ActorSnapshot actor)
         => operationTargetRepresentation is { } representation
@@ -255,7 +257,12 @@ public sealed class BulkOutfitService : IDisposable
     }
 
     private bool TryApplyOriginalOutfit(ActorSnapshot actor, OutfitData original, out OutfitData restored)
+        => TryResolveOriginalOutfit(actor, original, out restored) && ApplyOriginalOutfit(actor, restored);
+
+    internal bool TryResolveOriginalOutfit(ActorSnapshot actor, OutfitData? original, out OutfitData restored)
     {
+        if (original is null)
+            return memory.TryCapture(actor, out restored);
         restored = original;
         if (RestoreWithGameHeadSettings?.Invoke(actor.LogicalKey) is true)
         {
@@ -268,7 +275,7 @@ public sealed class BulkOutfitService : IDisposable
                 VisorToggled = game.VisorToggled,
             };
         }
-        return memory.TryApply(actor, restored);
+        return true;
     }
 
     public bool StartPersistentApply(LogicalActorKey actor, OutfitData outfit, out string message)
@@ -420,8 +427,7 @@ public sealed class BulkOutfitService : IDisposable
         var key = activeOperation.Targets[activeOperation.CurrentIndex];
         if (operationActorRestore is { } restoreActor)
         {
-            // The explicit batch uses the same Actor Restore operation as the list.
-            // Model-only Actors must not pass through the Human outfit capture path.
+            // The caller owns the restore scope, including whether a model redraw is needed.
             bool succeeded;
             try
             {

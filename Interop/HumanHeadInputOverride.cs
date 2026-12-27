@@ -32,13 +32,12 @@ internal sealed unsafe class HumanHeadInputOverride : IDisposable
     public void Dispose() => hook.Dispose();
 
     // A null appearance suspends the outer scope during an unrelated nested Create.
-    internal static nint Invoke(AppearanceData? appearance, Func<nint> original)
+    internal static nint Invoke(AppearanceData? appearance, Func<nint> original, bool restoreEquipment = false)
     {
         var previous = current;
         current = appearance is { Category: ModelCategory.Human }
             && (!appearance.Customize.IsDefaultOrEmpty || !appearance.Equipment.IsDefaultOrEmpty)
-                ? new SetupInput(appearance.Customize,
-                    appearance.Equipment.IsDefaultOrEmpty ? null : appearance.Equipment[0])
+                ? new SetupInput(appearance.Customize, appearance.Equipment, restoreEquipment || appearance.IsPlayerCustomizeReset)
                 : null;
         try
         {
@@ -67,33 +66,37 @@ internal sealed unsafe class HumanHeadInputOverride : IDisposable
         var customizeLength = input.Customize.IsDefaultOrEmpty ? 0 : input.Customize.Length;
         var customize = new Span<byte>((void*)data, customizeLength);
         Span<byte> previousCustomize = stackalloc byte[customizeLength];
+        var equipment = input.RestoreEquipment ? ((Human.DrawData*)data)->Equipments : default;
+        Span<EquipmentModelId> previousEquipment = stackalloc EquipmentModelId[equipment.Length];
+        equipment.CopyTo(previousEquipment);
         customize.CopyTo(previousCustomize);
-        input.Customize.AsSpan().CopyTo(customize);
         byte result;
         try
         {
+            input.Customize.AsSpan().CopyTo(customize);
+            for (var slot = 0; slot < equipment.Length; ++slot)
+                equipment[slot].Value = input.Equipment[slot];
             result = original(human, data);
         }
         finally
         {
             previousCustomize.CopyTo(customize);
+            previousEquipment.CopyTo(equipment);
         }
         // Setup's nested equipment setters may replace an explicit zero with a
         // retained hat. Feed the generated Human's pending head after those calls,
         // before CharacterBase.Create returns. No extra native setter is invoked.
-        if (input.Head is { } head)
-        {
-            var target = (Human*)human;
-            ((EquipmentModelId*)target->ChangedEquipData)->Value = head;
-            target->SlotNeedsUpdateBitfield |= 1u;
-        }
+        if (!input.Equipment.IsDefaultOrEmpty)
+            for (var slot = 0; slot < (input.RestoreEquipment ? input.Equipment.Length : 1); ++slot)
+                NativeOutfitMemory.SetPendingEquipment((Human*)human, slot, input.Equipment[slot]);
         return result;
     }
 
-    private sealed class SetupInput(ImmutableArray<byte> customize, ulong? head)
+    private sealed class SetupInput(ImmutableArray<byte> customize, ImmutableArray<ulong> equipment, bool restoreEquipment)
     {
         internal ImmutableArray<byte> Customize { get; } = customize;
-        internal ulong? Head { get; } = head;
+        internal ImmutableArray<ulong> Equipment { get; } = equipment;
+        internal bool RestoreEquipment { get; } = restoreEquipment && equipment.Length == 10;
         internal bool Consumed { get; set; }
     }
 

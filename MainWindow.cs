@@ -1297,9 +1297,20 @@ public sealed partial class MainWindow : Window, IDisposable
                 plugin.TrySetOutfitPinned(actor.Key, !actorPinned, out pinActionStatus);
             }
             ImGui.EndDisabled();
+            ImGui.SameLine();
+            var restoreLabel = T(TextKey.RestoreAllActorChanges);
+            if (ImGui.GetContentRegionAvail().X < ImGui.CalcTextSize(restoreLabel).X + ImGui.GetFontSize()
+                + ImGui.GetStyle().ItemInnerSpacing.X + ImGui.GetStyle().FramePadding.X * 2)
+                ImGui.NewLine();
+            ImGui.PushID("actor-restore-all");
+            var restoreAll = Dalamud.Interface.Components.ImGuiComponents.IconButtonWithText(
+                Dalamud.Interface.FontAwesomeIcon.Undo, restoreLabel, Vector2.Zero);
+            ImGui.PopID();
             if (actorPinned)
             {
                 ImGui.SameLine();
+                if (ImGui.GetContentRegionAvail().X < ImGui.CalcTextSize(T(TextKey.PinnedOutfit)).X)
+                    ImGui.NewLine();
                 ImGui.TextColored(new Vector4(1.0f, 0.74f, 0.25f, 1.0f), T(TextKey.PinnedOutfit));
             }
             DrawActorDetailTabs();
@@ -1320,6 +1331,8 @@ public sealed partial class MainWindow : Window, IDisposable
                     ImGui.EndChild();
                     break;
             }
+            if (restoreAll)
+                applySucceeded = plugin.TryRestoreActor(actor.Key, out applyStatus);
         }
         ImGui.EndChild();
     }
@@ -1407,8 +1420,19 @@ public sealed partial class MainWindow : Window, IDisposable
         }
 
         ImGui.Spacing();
-        if (ImGui.Button($"{T(TextKey.RestoreOriginalState)}###restore-actor"))
-            applySucceeded = plugin.TryRestoreActor(actor.Key, out applyStatus);
+        var resetRow = MeasureResetRow(ImGui.GetContentRegionAvail().X, TextKey.EquipmentResetHint);
+        if (DrawResetRow("###restore-actor", resetRow))
+        {
+            equipmentCopyOperation = null;
+            equipmentCopyStatus = string.Empty;
+            void ShowResult(bool success)
+            {
+                if (equipmentCopyStatusTarget == (actor.Key, current.RepresentationKey))
+                    equipmentCopyStatus = $"{T(TextKey.RestoreOriginalState)}  {T(success ? TextKey.Succeeded : TextKey.Failed)}";
+            }
+            if (!plugin.StartActorEquipmentRestore(current, ShowResult))
+                ShowResult(false);
+        }
     }
 
     private static void PushDangerButtonColors()

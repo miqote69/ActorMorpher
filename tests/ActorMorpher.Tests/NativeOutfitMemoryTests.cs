@@ -337,6 +337,39 @@ public sealed unsafe class NativeOutfitMemoryTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnlyIndividualPlayerRestoreKeepsArmorAfterSubstitutionOrStalePending(bool restore)
+    {
+        Human human = default;
+        var table = stackalloc nint[72];
+        new Span<nint>(table, 72).Clear();
+        table[69] = (nint)(delegate* unmanaged<CharacterBase*, uint, EquipmentModelId*, byte>)&SubstituteHead;
+        *(nint**)&human = table;
+        var pending = stackalloc byte[10 * 32];
+        new Span<byte>(pending, 10 * 32).Clear();
+        human.ChangedEquipData = pending;
+        var original = OutfitData.Create(Enumerable.Range(0, 10)
+            .Select(i => i == 3 ? default : new ArmorAppearance((ushort)(100 + i), 2, 7, 33)),
+            FacewearAppearance.Unavailable, false, false);
+        human.EquipmentModels[2] = Model(original.Equipment[2]);
+        human.SlotNeedsUpdateBitfield = (1u << 2) | (1u << 3);
+        *(ulong*)(pending + 2 * 32) = 91;
+        *(ulong*)(pending + 3 * 32) = 92;
+        NativeOutfitMemory.ApplyRenderedEquipment(&human, original, restoreEquipment: restore);
+        Assert.Equal(0UL, *(ulong*)pending);
+        for (var slot = 1; slot < 10; slot++)
+        {
+            var stale = slot is 2 or 3;
+            var entry = pending + slot * 32;
+            Assert.Equal(restore ? Model(original.Equipment[slot]).Value
+                : stale ? (ulong)(89 + slot) : 0xFFFFUL, *(ulong*)entry);
+            Assert.Equal(!restore && stale ? 0 : 1, *(int*)(entry + 8));
+        }
+        Assert.Equal(restore ? 0x3feu : 0xcu, human.SlotNeedsUpdateBitfield);
+    }
+
     [Fact]
     public void RestoringAlreadyLoadedHeadReplacesAStalePendingHead()
     {

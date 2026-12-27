@@ -92,6 +92,18 @@ public sealed unsafe class NativeDrawObjectInjector : IDisposable
         return InvokeWithTemporaryBacking(context, gameObject, static target => target->EnableDraw());
     }
 
+    internal static void InvokeLocalRestore(ActorSnapshot actor, nint target, ReadOnlySpan<byte> fieldCustomize,
+        ReadOnlySpan<ulong> equipment, Action enableDraw)
+    {
+        // Snapshot the field player before Create listeners run, including when drawing the GPose copy.
+        var previous = active;
+        var input = new AppearanceData(0, ModelCategory.Human, 0, AppearanceCompleteness.ModelOnly,
+            [.. fieldCustomize], [.. equipment], null, null, null, null);
+        active = new InjectionContext(actor.LogicalKey, actor.RepresentationKey, input) { RestoreTarget = target };
+        try { enableDraw(); }
+        finally { active = previous; }
+    }
+
     public void EnablePersistentAppearance(ActorSnapshot actor)
     {
         if (disposed)
@@ -148,8 +160,29 @@ public sealed unsafe class NativeDrawObjectInjector : IDisposable
         hook.Enable();
     }
 
+    internal readonly struct RestoreDrawScope : IDisposable
+    {
+        private readonly InjectionContext? suspended;
+
+        internal RestoreDrawScope(nint target)
+        {
+            if (active is { IsLocalRestore: true } restore && restore.RestoreTarget != target)
+            {
+                suspended = restore;
+                active = null;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (suspended is not null) active = suspended;
+        }
+    }
+
     private void PersistentEnableDrawDetour(GameObject* gameObject, Hook<EnableDrawDelegate> drawHook)
     {
+        // An unrelated nested draw must run its own normal path, including any pinned appearance.
+        using var restoreScope = new RestoreDrawScope((nint)gameObject);
         if (disposed || gameObject is null)
         {
             drawHook.Original(gameObject);
@@ -432,6 +465,19 @@ public sealed unsafe class NativeDrawObjectInjector : IDisposable
             character->ModelScale = scale;
     }
 
+    internal static nint InvokeGameCreate(Func<nint> original)
+    {
+        // Claim only the first Create. Nested and subsequent Creates suspend the setup override.
+        AppearanceData? input = null;
+        if (active is { IsLocalRestore: true } restore)
+        {
+            active = null;
+            input = restore.Appearance;
+        }
+        return NativeEquipmentColors.DuringCreate(null,
+            () => HumanHeadInputOverride.Invoke(input, original, restoreEquipment: input is not null));
+    }
+
     private CharacterBase* CreateCharacterBaseDetour(
         uint modelId,
         CustomizeData* customize,
@@ -439,10 +485,8 @@ public sealed unsafe class NativeDrawObjectInjector : IDisposable
         byte unknown)
     {
         var context = active;
-        if (context is null || context.CreateCallObserved)
-            return (CharacterBase*)NativeEquipmentColors.DuringCreate(null,
-                () => HumanHeadInputOverride.Invoke(null,
-                    () => (nint)createHook.Original(modelId, customize, equipment, unknown)));
+        if (context is null || context.CreateCallObserved || context.IsLocalRestore)
+            return (CharacterBase*)InvokeGameCreate(() => (nint)createHook.Original(modelId, customize, equipment, unknown));
         context.CreateCallObserved = true;
         if (context.ConsumerTransaction is { } transaction)
             transaction.TryBeginCreate();
@@ -1082,6 +1126,8 @@ public sealed unsafe class NativeDrawObjectInjector : IDisposable
         public ushort RuntimeObjectIndex { get; init; }
         public bool IsCutsceneCopy { get; init; }
         public bool OutfitOnly { get; init; }
+        public nint RestoreTarget { get; init; }
+        public bool IsLocalRestore => RestoreTarget != 0;
         public bool CreateCallObserved { get; set; }
         public bool CreateCallSucceeded { get; set; }
         public nint CreatedCharacterBaseAddress { get; set; }

@@ -30,6 +30,8 @@ public sealed record AppearanceData(
     internal bool UsesGameHeadSettings { get; init; }
     // Only a queued customize redraw can carry this request to reuse the live model's equipment scope.
     internal bool UsesRetainedPlayerEquipment { get; init; }
+    // One explicit character reset redraw, never part of a retained appearance.
+    internal bool IsPlayerCustomizeReset { get; init; }
     // Request metadata only. The saved pin owns the job; this travels with a queued
     // maintenance operation so a later job change cannot reapply its old weapons.
     internal WeaponPinScope? PinnedWeaponScope { get; init; }
@@ -64,10 +66,11 @@ public sealed record AppearanceData(
     }
 
     internal AppearanceData WithoutWeaponRequest()
-        => CapturedWeaponJob is null && PinnedWeaponScope is null && !UsesRetainedPlayerEquipment
+        => CapturedWeaponJob is null && PinnedWeaponScope is null && !UsesRetainedPlayerEquipment && !IsPlayerCustomizeReset
             ? this : this with
             {
                 CapturedWeaponJob = null, PinnedWeaponScope = null, UsesRetainedPlayerEquipment = false,
+                IsPlayerCustomizeReset = false,
             };
 
     internal AppearanceData ForPublication(byte classJob)

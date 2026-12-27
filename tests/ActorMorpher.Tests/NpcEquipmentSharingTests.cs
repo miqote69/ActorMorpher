@@ -41,6 +41,50 @@ public sealed class NpcEquipmentSharingTests
     }
 
     [Fact]
+    public void EquipmentRestoreUpdatesExistingSharedArmorWithoutStartingOrRepeatingSharing()
+    {
+        var store = new PinnedOutfitStore(new Configuration(), () => { }, () => 1, Resolve);
+        var source = Actor(100, 1);
+        var other = Actor(101, 2);
+        var original = Equipment(20);
+        store.RestoreEquipment(source, original, null);
+        Assert.False(store.HasSharedNpcEquipment);
+        Assert.True(store.ShareNpcEquipment(source, Equipment(80)));
+        Assert.False(store.TryGetSharedNpcEquipment(source, out _));
+        store.RestoreEquipment(source, original, null);
+        Assert.False(store.TryGetSharedNpcEquipment(source, out _));
+        Assert.True(store.TryGetSharedNpcEquipment(other, out var restored));
+        Assert.Same(original, restored);
+        Assert.Equal(0, store.Count);
+    }
+
+    [Fact]
+    public void EquipmentRestorePreservesSharedCustomizeAndStoppedPins()
+    {
+        var config = new Configuration();
+        var store = new PinnedOutfitStore(config, () => { }, () => 1, Resolve);
+        var source = Actor(100, 1);
+        var other = Actor(101, 2);
+        var third = Actor(102, 3);
+        store.PinCurrent([source, other, third], _ => Appearance(11, 80));
+        Assert.True(store.TryGetSharedNpcCustomize(source, out var customize));
+        store.RestoreEquipment(source, Equipment(20), null);
+        Assert.True(store.TryGetSharedNpcCustomize(source, out var retained));
+        Assert.Same(customize, retained);
+        Assert.True(store.TryGetAppearance(other, out var updated));
+        Assert.Equal(customize.Customize, updated.Customize);
+        Assert.Equal((ushort)20, EquipmentDisplayFormatting.CreateHumanOutfit(updated)!.Equipment[1].Set);
+        Assert.True(store.Unpin(third));
+        store.RestoreEquipment(source, Equipment(35), null);
+        Assert.True(store.TryGetAppearance(source, out var individual));
+        Assert.Equal((ushort)35, EquipmentDisplayFormatting.CreateHumanOutfit(individual)!.Equipment[1].Set);
+        Assert.True(store.TryGetAppearance(other, out var unchanged));
+        Assert.Same(updated, unchanged);
+        Assert.All(config.PinnedOutfitsByCharacter[1], pin => Assert.True(pin.NpcGroupSharingStopped));
+        Assert.False(store.HasSharedNpcEquipment);
+    }
+
+    [Fact]
     public void LatestUserEquipmentAlignsIndividualPinsButKeepsCustomizationAndIdentitySeparate()
     {
         var config = new Configuration();

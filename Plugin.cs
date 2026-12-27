@@ -42,7 +42,7 @@ public sealed partial class Plugin : IDalamudPlugin
     [PluginService] private static ITextureProvider TextureProvider { get; set; } = null!;
 
     private readonly MainWindow mainWindow;
-    private readonly HashSet<Guid> modelSearchOperations = new();
+    private readonly Dictionary<Guid, CustomizeCopyData?> modelSearchOperations = new();
     private readonly GlamourPlateImportOperation plateImport = new();
     private readonly GlamourPlateCache plateCache;
     internal ulong PlateOwner => ClientState.IsLoggedIn ? PlayerState.ContentId : 0;
@@ -259,6 +259,8 @@ public sealed partial class Plugin : IDalamudPlugin
             diagnosticRouter)
         {
             RestoreWithGameHeadSettings = key => appearancePersistence.GetModel(key)?.UsesGameHeadSettings == true,
+            ApplyOriginalOutfit = (actor, outfit) => outfitMemory.TryApply(actor, outfit,
+                actor.IsLocalPlayer && pendingActorRestoreRedraws.Contains(actor.LogicalKey)),
         };
         appearanceApplyService.OperationCompleted += OnAppearanceOperationCompleted;
         bulkOutfitService.ActorOperationCompleted += OnBulkOutfitActorOperationCompleted;
@@ -1281,8 +1283,15 @@ public sealed partial class Plugin : IDalamudPlugin
             || !appearanceApplyService.TryApply(snapshot,
                 model.ModelAppearance.WithCapturedWeaponJob(ResolveWeaponActor(snapshot).LocalWeaponJob), out operationId, out message))
             return false;
-        modelSearchOperations.Add(operationId);
+        modelSearchOperations.Add(operationId, LocalPlayerCustomize(snapshot));
         return true;
+    }
+
+    private CustomizeCopyData? LocalPlayerCustomize(ActorSnapshot snapshot)
+    {
+        if (!snapshot.IsLocalPlayer) return null;
+        return appearancePersistence.GetOriginalCustomize(snapshot, FieldPlayerCustomize(snapshot))
+            ?? (CustomizeCopyData.TryCreate(snapshot.CurrentAppearance, out var original) ? original : null);
     }
 
     private bool TryGetCurrentTarget(out ActorSnapshot snapshot, out string message)
@@ -1308,12 +1317,15 @@ public sealed partial class Plugin : IDalamudPlugin
     public bool TryApplyModel(LogicalActorKey actor, ModelSearchEntry model, out Guid operationId, out string message)
     {
         restoreStatus = string.Empty;
-        var desired = actor.ObjectKind == ObjectKind.Pc && actorRegistry.TryGet(actor, out var target)
-            ? model.ModelAppearance.WithCapturedWeaponJob(ResolveWeaponActor(target.Current).LocalWeaponJob)
+        var player = actor.ObjectKind == ObjectKind.Pc && actorRegistry.TryGet(actor, out var target) ? target : null;
+        var desired = player is not null
+            ? model.ModelAppearance.WithCapturedWeaponJob(ResolveWeaponActor(player.Current).LocalWeaponJob)
             : model.ModelAppearance;
         if (!appearanceApplyService.TryApply(actor, desired, out operationId, out message))
             return false;
-        modelSearchOperations.Add(operationId);
+        // The active GPose representation can differ from the first registry entry.
+        modelSearchOperations.Add(operationId, player is { IsLocalPlayer: true } && actorResolver.TryResolve(actor, out var current)
+            ? LocalPlayerCustomize(current) : null);
         return true;
     }
 
@@ -1341,7 +1353,7 @@ public sealed partial class Plugin : IDalamudPlugin
                     restoreStatus = message;
                     return false;
                 }
-                return CompleteActorRestore(actor, out message, outfitRestored: true);
+                return CompleteActorRestore(actor, out message, restoreWithinBatch: true, outfitRestored: true);
             }
             if (!pendingActorRestoreRedraws.Add(actor))
             {
@@ -1363,10 +1375,11 @@ public sealed partial class Plugin : IDalamudPlugin
         }
 
         redrawCoordinator.Cancel(actor, "Explicit restore requested.");
-        return CompleteActorRestore(actor, out message);
+        return CompleteActorRestore(actor, out message, restoreWithinBatch);
     }
 
-    private bool CompleteActorRestore(LogicalActorKey actor, out string message, bool outfitRestored = false)
+    private bool CompleteActorRestore(LogicalActorKey actor, out string message, bool restoreWithinBatch,
+        bool outfitRestored = false, OutfitData? restoredOutfit = null)
     {
         // Restore an applied local NPC model through the game redraw even if an
         // outfit was also restored. A pin alone does not require a model redraw.
@@ -1374,7 +1387,9 @@ public sealed partial class Plugin : IDalamudPlugin
         var weaponColorsConfirmed = true;
         if (!appearancePersistence.HasLocalModelSearchAppearance(actor)
             && actorResolver.TryResolve(actor, out var restored)
-            && actorRegistry.CaptureCurrentAppearance(restored) is { } rendered
+            && (!outfitRestored && UseFieldCustomizeForRestore(restored, restoreWithinBatch)
+                ? actorRegistry.CaptureCustomizeAppearance(restored)
+                : actorRegistry.CaptureCurrentAppearance(restored)) is { } rendered
             && appearanceMemory.TryCapture(restored, out var gameAppearance)
             && PinnedOutfitStore.CanMaintainWithOutfit(rendered, gameAppearance)
             && (outfitRestored || ((appearancePersistence.HasWeaponOverride(actor) || appearancePersistence.GetModel(actor) is not null)
@@ -1406,14 +1421,19 @@ public sealed partial class Plugin : IDalamudPlugin
             restoreStatus = message;
             return false;
         }
-        var succeeded = TryRequestGameAppearanceRedraw(current, out message);
+        var succeeded = TryRequestGameAppearanceRedraw(current, restoreWithinBatch, restoredOutfit, out message);
         restoreStatus = message;
         return succeeded;
     }
 
-    private bool TryRequestGameAppearanceRedraw(ActorSnapshot actor, out string message)
+    internal static bool UseFieldCustomizeForRestore(ActorSnapshot actor, bool restoreWithinBatch)
+        => !restoreWithinBatch && actor.IsLocalPlayer && actor.ObjectKind == ObjectKind.Pc;
+
+    private bool TryRequestGameAppearanceRedraw(ActorSnapshot actor, bool restoreWithinBatch,
+        OutfitData? restoredOutfit, out string message)
     {
-        if (!redrawBackend.TryDisable(actor) || !redrawBackend.TryEnable(actor, null, Guid.Empty))
+        if (!redrawBackend.TryDisable(actor) || !redrawBackend.TryEnableGameAppearance(actor,
+                UseFieldCustomizeForRestore(actor, restoreWithinBatch), restoredOutfit))
         {
             message = "The actor could not be redrawn.";
             return false;
@@ -1654,7 +1674,7 @@ public sealed partial class Plugin : IDalamudPlugin
         }
         if (HandleEquipmentOperationCompleted(operationId, actor, representation, applied, succeeded, maintenance))
             return;
-        var modelSearchApply = modelSearchOperations.Remove(operationId);
+        var modelSearchApply = modelSearchOperations.Remove(operationId, out var beforeModel);
         var customizeEdit = customizeOperations.Remove(operationId, out var requestId);
         try
         {
@@ -1668,9 +1688,10 @@ public sealed partial class Plugin : IDalamudPlugin
                     && modelSearchApply)
                 {
                     var pending = pendingCustomizeEdits.GetLatest(actor, representation);
-                    appearancePersistence.RebaseOriginalCustomize(current,
-                        pending is not null && CustomizeCopyData.TryCreate(applied, out var original) ? original : null);
-                    mainWindow.RebaseCustomizeDraft(current, applied, pending);
+                    var original = appearancePersistence.RebaseOriginalCustomize(current, current.IsLocalPlayer
+                        ? beforeModel
+                        : pending is not null && CustomizeCopyData.TryCreate(applied, out var baseline) ? baseline : null);
+                    mainWindow.RebaseCustomizeDraft(current, applied, pending, original);
                 }
             }
         }
@@ -1731,7 +1752,8 @@ public sealed partial class Plugin : IDalamudPlugin
                 return;
             }
 
-            if (!CompleteActorRestore(actor, out var redrawMessage, outfitRestored: true))
+            if (!CompleteActorRestore(actor, out var redrawMessage, restoreWithinBatch: false,
+                    outfitRestored: true, restoredOutfit: desired))
             {
                 ReportRestoreRedrawFailure(actor, redrawMessage);
                 return;

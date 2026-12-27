@@ -5,6 +5,51 @@ public sealed partial class Plugin
     private readonly Dictionary<Guid, (EquipmentCopyData Data, OutfitData? Original)> equipmentCopyOperations = new();
     internal event Action<Guid, bool>? EquipmentOperationCompleted;
 
+    internal bool StartActorEquipmentRestore(ActorSnapshot selected, Action<bool> completed)
+        => bulkOutfitService.StartActorRestore([selected.LogicalKey], actor =>
+        {
+            var restored = !appearanceApplyService.IsPending(actor)
+                && actorResolver.TryResolve(actor, selected.RepresentationKey, out var current)
+                && actorRegistry.TryGet(actor, out var entry)
+                && actorRegistry.CaptureCurrentAppearance(current) is { Category: ModelCategory.Human } rendered
+                && appearanceMemory.TryCapture(current, out var game)
+                && game.Category == ModelCategory.Human
+                && RestoreActorEquipment(ResolveWeaponActor(current), entry, rendered, game);
+            completed(restored);
+            return restored;
+        }, out _);
+
+    private bool RestoreActorEquipment(ActorSnapshot actor, ActorEntry entry, AppearanceData rendered, AppearanceData game)
+    {
+        var key = actor.LogicalKey;
+        appearancePersistence.Outfits.TryGet(key, out var state);
+        if (!bulkOutfitService.TryResolveOriginalOutfit(actor, state?.Original, out var original))
+            return false;
+
+        // Apply only the armor to the existing draw. Both paths below share the same per-hand restore.
+        var restorePlayer = actor.IsLocalPlayer;
+        if (restorePlayer && state is null && actor.RepresentationKey.IsGPoseRepresentation)
+            original = outfitMemory.WithFieldArmor(original);
+        var attached = outfitMemory.TryPasteAttachedEquipment(actor, EquipmentCopyData.FromOutfit(original), restorePlayer);
+        if (!(attached ?? outfitMemory.TryApply(actor, original, restorePlayer)))
+            return false;
+        if (game.Mainhand is { } main && (rendered.Mainhand != main || rendered.MainhandDyes != game.MainhandDyes)
+            && !outfitMemory.TryApplyWeapon(actor, false, main, game.MainhandDyes, clearColors: true))
+            return false;
+        if (game.Offhand is { } off && (rendered.Offhand != off || rendered.OffhandDyes != game.OffhandDyes)
+            && !outfitMemory.TryApplyWeapon(actor, true, off, game.OffhandDyes, clearColors: true))
+            return false;
+
+        var equipment = EquipmentCopyData.FromOutfit(original, game.Mainhand, game.Offhand,
+            game.MainhandDyes, game.OffhandDyes);
+        bulkOutfitService.ForgetOverride(key);
+        appearancePersistence.RestoreEquipment(actor, equipment);
+        pinnedOutfitStore.RestoreEquipment(entry, equipment, actor.LocalWeaponJob);
+        if (appearancePersistence.GetRetainedAppearance(actor with { CurrentAppearance = equipment.ApplyTo(rendered) }) is { } updated)
+            actorRegistry.RecordAppliedAppearance(key, actor.RepresentationKey, updated);
+        return true;
+    }
+
     public void PasteEquipmentToSource(EquipmentCopyData data)
         => bulkOutfitService.SetSourceOutfit(data.Outfit);
 

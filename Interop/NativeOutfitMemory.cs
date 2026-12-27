@@ -38,16 +38,21 @@ public sealed unsafe class NativeOutfitMemory : IOutfitMemory
             outfit = null!;
             return false;
         }
-        var equipment = character->DrawData.EquipmentModelIds
-            .ToArray()
-            .Select(static item => new ArmorAppearance(item.Id, item.Variant, item.Stain0, item.Stain1));
         outfit = OutfitData.Create(
-            equipment,
+            GameArmor(character),
             new FacewearAppearance(true, character->DrawData.GlassesIds[0]),
             !character->DrawData.IsHatHidden,
             character->DrawData.IsVisorToggled) with { VieraEarsHidden = character->DrawData.VieraEarsHidden };
         return true;
     }
+
+    private static ImmutableArray<ArmorAppearance> GameArmor(Character* character)
+        => character->DrawData.EquipmentModelIds.ToArray()
+            .Select(static item => new ArmorAppearance(item.Id, item.Variant, item.Stain0, item.Stain1)).ToImmutableArray();
+
+    internal OutfitData WithFieldArmor(OutfitData outfit)
+        => objectTable.LocalPlayer is { Address: not 0 } player
+            ? outfit with { Equipment = GameArmor((Character*)player.Address) } : outfit;
 
     public bool TryCaptureRendered(ActorSnapshot actor, out OutfitData outfit)
     {
@@ -220,7 +225,7 @@ public sealed unsafe class NativeOutfitMemory : IOutfitMemory
         }
     }
 
-    internal bool? TryPasteAttachedEquipment(ActorSnapshot actor, EquipmentCopyData copy)
+    internal bool? TryPasteAttachedEquipment(ActorSnapshot actor, EquipmentCopyData copy, bool restoreEquipment = false)
     {
         if (!TryResolve(actor, out var character))
             return false;
@@ -229,7 +234,7 @@ public sealed unsafe class NativeOutfitMemory : IOutfitMemory
             return null;
 
         // Recreating the body discards the rider's current attachment.
-        if (!TryApplyToDraw(actor, character, draw, copy.Outfit))
+        if (!TryApplyToDraw(actor, character, draw, copy.Outfit, restoreEquipment))
             return false;
         if (!copy.IncludesWeapons)
             return true;
@@ -242,15 +247,18 @@ public sealed unsafe class NativeOutfitMemory : IOutfitMemory
     }
 
     public bool TryApply(ActorSnapshot actor, OutfitData outfit)
+        => TryApply(actor, outfit, false);
+
+    internal bool TryApply(ActorSnapshot actor, OutfitData outfit, bool restoreEquipment)
     {
         if (!TryResolveHuman(actor, out var character))
             return false;
 
-        return TryApplyToDraw(actor, character, ((GameObject*)character)->GetCharacterBase(), outfit);
+        return TryApplyToDraw(actor, character, ((GameObject*)character)->GetCharacterBase(), outfit, restoreEquipment);
     }
 
     private bool TryApplyToDraw(ActorSnapshot actor, Character* character, CharacterBase* characterBase,
-        OutfitData outfit)
+        OutfitData outfit, bool restoreEquipment)
     {
         if (outfit.Equipment.Length != character->DrawData.EquipmentModelIds.Length
             || characterBase is null || characterBase->GetModelType() != CharacterBase.ModelType.Human)
@@ -265,7 +273,7 @@ public sealed unsafe class NativeOutfitMemory : IOutfitMemory
             character->DrawData.HideHeadgear(0, !outfit.HatVisible);
         // Visibility can queue the original game head. Queue our selected head
         // afterwards so showing an override (or explicit unequip) keeps it.
-        ApplyRenderedEquipment(human, outfit, visibilityChanged);
+        ApplyRenderedEquipment(human, outfit, visibilityChanged, restoreEquipment);
         ObserveAnimation(diagnostics, characterBase, "AfterOutfitQueue");
         for (var slot = 0; slot < outfit.Equipment.Length; ++slot)
             NativeEquipmentColors.ApplySlot(characterBase, slot, outfit.Equipment[slot],
@@ -405,7 +413,8 @@ public sealed unsafe class NativeOutfitMemory : IOutfitMemory
         => address == 0 ? null : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             System.Text.Encoding.UTF8.GetBytes($"{session}:{address:X}")).AsSpan(0, 8));
 
-    internal static void ApplyRenderedEquipment(Human* human, OutfitData outfit, bool visibilityChanged = false)
+    internal static void ApplyRenderedEquipment(Human* human, OutfitData outfit, bool visibilityChanged = false,
+        bool restoreEquipment = false)
     {
         for (var index = 0; index < outfit.Equipment.Length; ++index)
         {
@@ -417,26 +426,31 @@ public sealed unsafe class NativeOutfitMemory : IOutfitMemory
                 Stain0 = source.Stain1,
                 Stain1 = source.Stain2,
             };
-            ApplyRenderedEquipmentSlot(human, index, model, index == 0 && visibilityChanged);
+            ApplyRenderedEquipmentSlot(human, index, model, index == 0 && visibilityChanged, restoreEquipment);
         }
     }
 
-    private static void ApplyRenderedEquipmentSlot(Human* human, int index, EquipmentModelId model, bool force = false)
+    private static void ApplyRenderedEquipmentSlot(Human* human, int index, EquipmentModelId model, bool force = false,
+        bool restoreEquipment = false)
     {
-        var pendingHeadDiffers = index == 0 && (human->SlotNeedsUpdateBitfield & 1u) != 0
-            && human->ChangedEquipData != null && ((EquipmentModelId*)human->ChangedEquipData)->Value != model.Value;
-        if (!force && !pendingHeadDiffers && human->EquipmentModels[index].Value == model.Value)
+        var keepRequested = index == 0 || restoreEquipment;
+        var pendingDiffers = keepRequested && (human->SlotNeedsUpdateBitfield & (1u << index)) != 0
+            && human->ChangedEquipData != null && ((EquipmentModelId*)(human->ChangedEquipData + index * 32))->Value != model.Value;
+        if (!force && !pendingDiffers && human->EquipmentModels[index].Value == model.Value)
             return;
 
         var requested = model.Value;
         ((CharacterBase*)human)->SetEquipmentSlotModel((uint)index, &model);
-        if (index == 0)
-        {
-            // A nested setter can reinterpret an empty Head as a hat-visibility
-            // update. Keep this operation's head in the existing pending slot.
-            ((EquipmentModelId*)human->ChangedEquipData)->Value = requested;
-            human->SlotNeedsUpdateBitfield |= 1u;
-        }
+        if (keepRequested)
+            SetPendingEquipment(human, index, requested);
+    }
+
+    // A nested setter can substitute a different model. Preserve the rest of the pending entry.
+    internal static void SetPendingEquipment(Human* human, int index, ulong requested)
+    {
+        if (human->ChangedEquipData == null) return;
+        ((EquipmentModelId*)(human->ChangedEquipData + index * 32))->Value = requested;
+        human->SlotNeedsUpdateBitfield |= 1u << index;
     }
 
     private bool TryResolveHuman(ActorSnapshot expected, out Character* character)

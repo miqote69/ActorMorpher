@@ -135,7 +135,7 @@ public sealed class NpcCustomizeSharingCompletionTests
             Set(Plugin, "pinnedOutfitStore", Store);
             Set(Plugin, "appearancePersistence", new ActorAppearancePersistence(() => 1));
             Set(Plugin, "equipmentCopyOperations", new Dictionary<Guid, (EquipmentCopyData, OutfitData?)>());
-            Set(Plugin, "modelSearchOperations", new HashSet<Guid>());
+            Set(Plugin, "modelSearchOperations", new Dictionary<Guid, CustomizeCopyData?>());
             Set(Plugin, "customizeOperations", CustomizeOperations);
             Set(Plugin, "failedPinnedAppearanceStates", new Dictionary<LogicalActorKey, Plugin.PinObservation<AppearanceData>>());
             Set(Plugin, "failedPinnedOutfitReapplyStates", new Dictionary<LogicalActorKey, Plugin.PinObservation<OutfitData>>());

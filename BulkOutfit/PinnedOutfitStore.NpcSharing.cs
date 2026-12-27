@@ -144,6 +144,29 @@ public sealed partial class PinnedOutfitStore
     internal void MarkSharedNpcEquipmentAttempted(ActorEntry actor)
         => FindSharedEquipment(actor, out _)?.Attempted.Add((actor.Key, actor.Current.RepresentationKey));
 
+    internal void RestoreEquipment(ActorEntry actor, EquipmentCopyData equipment, byte? currentWeaponJob)
+    {
+        if (FindSharedEquipment(actor, out var owner) is not { Equipment: not null } shared)
+        {
+            UpdateEquipment(actor, equipment, currentWeaponJob: currentWeaponJob);
+            return;
+        }
+
+        // Restoring an existing shared outfit must not start a new share or reset customize attempts.
+        shared.Equipment = equipment;
+        var changed = false;
+        foreach (var pin in PinsForOwner(owner) ?? [])
+        {
+            if (!pin.Matches(actor) && (pin.NpcGroupSharingStopped || !BelongsTo(pin, shared.Group)))
+                continue;
+            ApplyEquipmentToPin(pin, equipment);
+            if (pin.Appearance is null && !pin.NpcGroupSharingStopped)
+                pin.SharedWeapons = new(equipment.Mainhand, equipment.Offhand, equipment.MainhandDyes, equipment.OffhandDyes);
+            changed = true;
+        }
+        if (changed) save();
+    }
+
     internal bool ShareNpcEquipment(ActorEntry actor, EquipmentCopyData equipment)
         => ShareNpcChanges(actor, equipment, null);
 

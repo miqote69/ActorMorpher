@@ -1,6 +1,8 @@
 using ActorMorpher.Customization;
 using ActorMorpher.Localization;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface;
+using Dalamud.Interface.Utility;
 using System.Numerics;
 
 namespace ActorMorpher;
@@ -47,7 +49,8 @@ public sealed partial class MainWindow
         CustomizeEditor.DrawTabs("actor-detail-tab", ref actorDetailTab, tabs.Select(key => T(key)).ToArray(), false);
     }
 
-    internal void RebaseCustomizeDraft(ActorSnapshot current, AppearanceData applied, CustomizeLiveRequest? pending)
+    internal void RebaseCustomizeDraft(ActorSnapshot current, AppearanceData applied, CustomizeLiveRequest? pending,
+        CustomizeCopyData? original)
     {
         if (customizeDraft is null || !customizeDraft.Matches(current))
             return;
@@ -56,7 +59,7 @@ public sealed partial class MainWindow
             customizeDraft = null;
             return;
         }
-        var draft = new CustomizeEditState(current, applied.Customize, applied.CustomizeColors, null,
+        var draft = new CustomizeEditState(current, applied.Customize, applied.CustomizeColors, original,
             applied.ExtendedHeight, applied.ExtendedBust);
         if (pending is not null && CustomizeCopyData.TryCreate(pending.CreateAppearance(applied), out var data))
             draft.Paste(data);
@@ -100,10 +103,8 @@ public sealed partial class MainWindow
         if (customizeCategory == 2)
             CustomizeEditor.DrawHairHeader(customizeDraft, plugin.CustomizeCatalog, key => T(key));
         var footerWidth = ImGui.GetContentRegionAvail().X;
-        var resetWidth = Math.Max(100, ImGui.CalcTextSize(T(TextKey.CustomizeReset)).X + ImGui.GetFrameHeight() + 24);
-        var hintWidth = Math.Max(1, footerWidth - resetWidth - 24);
-        var hintHeight = ImGui.CalcTextSize(T(TextKey.CustomizeRealtimeHint), false, hintWidth).Y;
-        var footer = 3 * ImGui.GetStyle().ItemSpacing.Y + 2 + Math.Max(34, hintHeight)
+        var resetRow = MeasureResetRow(footerWidth, TextKey.CustomizeRealtimeHint);
+        var footer = 3 * ImGui.GetStyle().ItemSpacing.Y + 2 + resetRow.Height
             + (!string.IsNullOrEmpty(customizeStatus)
                 ? ImGui.CalcTextSize(customizeStatus, false, Math.Max(1, footerWidth)).Y + ImGui.GetStyle().ItemSpacing.Y : 0);
         var colors = customizeCategory == 3;
@@ -132,25 +133,69 @@ public sealed partial class MainWindow
             SubmitCustomizeEdit(current, customizeDraft.GetFieldChangeMasks(), customizeDraft.ColorChangeMask);
         ImGui.Separator();
         if (!string.IsNullOrEmpty(customizeStatus)) ImGui.TextWrapped(customizeStatus);
-        ImGui.PushStyleColor(ImGuiCol.Button, Vector4.Zero);
         ImGui.PushID("customize-reset");
-        var reset = Dalamud.Interface.Components.ImGuiComponents.IconButtonWithText(Dalamud.Interface.FontAwesomeIcon.Undo,
-            T(TextKey.CustomizeReset), new Vector2(resetWidth, 34));
+        var reset = DrawResetRow("##reset", resetRow);
         ImGui.PopID();
         if (reset)
         {
             CustomizeEditor.ClearHexInput();
             customizeDraft.Reset();
-            SubmitCustomizeEdit(current);
+            SubmitCustomizeEdit(current, reset: true);
         }
+    }
+
+    private readonly record struct ResetRowLayout(string Label, Vector2 LabelSize, Vector2 ButtonSize,
+        string Hint, float HintSpacing, float HintWidth, float Height, float Scale);
+
+    private ResetRowLayout MeasureResetRow(float width, TextKey hintKey)
+    {
+        var scale = ImGuiHelpers.GlobalScale;
+        var label = T(TextKey.CustomizeReset);
+        var labelSize = ImGui.CalcTextSize(label);
+        var resetWidth = Math.Max(100 * scale, labelSize.X + ImGui.GetFrameHeight() + 24 * scale);
+        var resetHeight = 34 * scale;
+        var labelOffsetY = MathF.Ceiling((resetHeight - labelSize.Y) * 0.5f);
+        var hint = T(hintKey);
+        var hintSpacing = 24 * scale;
+        var hintWidth = Math.Max(1, width - resetWidth - hintSpacing);
+        var hintHeight = ImGui.CalcTextSize(hint, false, hintWidth).Y;
+        var rowHeight = Math.Max(resetHeight, labelOffsetY + hintHeight);
+        return new(label, labelSize, new Vector2(resetWidth, resetHeight), hint, hintSpacing, hintWidth, rowHeight, scale);
+    }
+
+    private bool DrawResetRow(string id, ResetRowLayout row)
+    {
+        ImGui.PushStyleColor(ImGuiCol.Button, Vector4.Zero);
+        var reset = ImGui.Button(id, row.ButtonSize);
         ImGui.PopStyleColor();
-        var edge = ImGui.GetItemRectMax();
-        ImGui.GetWindowDrawList().AddLine(edge + new Vector2(8, -25), edge + new Vector2(8, -9), ImGui.GetColorU32(ImGuiCol.Separator));
-        ImGui.SameLine(0, 24);
-        ImGui.SetCursorPosY(ImGui.GetCursorPosY() + Math.Max(0, (34 - hintHeight) / 2));
-        ImGui.PushTextWrapPos();
-        ImGui.TextDisabled(T(TextKey.CustomizeRealtimeHint));
-        ImGui.PopTextWrapPos();
+        var min = ImGui.GetItemRectMin();
+        var max = ImGui.GetItemRectMax();
+        var center = (min + max) * 0.5f;
+        var labelY = MathF.Round(center.Y - row.LabelSize.Y * 0.5f);
+        var gap = 3 * row.Scale;
+        float labelX;
+        var draw = ImGui.GetWindowDrawList();
+        var textColor = ImGui.GetColorU32(ImGuiCol.Text);
+        using (plugin.PushIconFont())
+        {
+            var icon = FontAwesomeIcon.Undo.ToIconString();
+            var size = ImGui.CalcTextSize(icon);
+            var iconX = MathF.Round(center.X - (size.X + gap + row.LabelSize.X) * 0.5f);
+            draw.AddText(new Vector2(iconX, MathF.Round(center.Y - size.Y * 0.5f)), textColor, icon);
+            labelX = iconX + size.X + gap;
+        }
+        draw.AddText(new Vector2(labelX, labelY), textColor, row.Label);
+        var separatorX = max.X + 8 * row.Scale;
+        draw.AddLine(new Vector2(separatorX, center.Y - 8 * row.Scale), new Vector2(separatorX, center.Y + 8 * row.Scale),
+            ImGui.GetColorU32(ImGuiCol.Separator));
+        draw.AddText(ImGui.GetFont(), ImGui.GetFontSize(), new Vector2(max.X + row.HintSpacing, labelY),
+            ImGui.GetColorU32(ImGuiCol.TextDisabled), row.Hint, row.HintWidth);
+        if (row.Height > row.ButtonSize.Y)
+        {
+            ImGui.SameLine(0, row.HintSpacing);
+            ImGui.Dummy(new Vector2(row.HintWidth, row.Height));
+        }
+        return reset;
     }
 
     private void DrawCustomizeCopyActions(ActorSnapshot current, bool hasHumanDraft)
@@ -205,12 +250,12 @@ public sealed partial class MainWindow
     }
 
     private void SubmitCustomizeEdit(ActorSnapshot current, System.Collections.Immutable.ImmutableArray<byte> customizeMasks = default,
-        uint colorMask = uint.MaxValue)
+        uint colorMask = uint.MaxValue, bool reset = false)
     {
         var requestId = Guid.NewGuid();
         customizeOperation = requestId;
         customizeSucceeded = null;
-        SetCustomizeSubmissionStatus(plugin.TryApplyCustomize(current, customizeDraft!, requestId, out _, customizeMasks, colorMask));
+        SetCustomizeSubmissionStatus(plugin.TryApplyCustomize(current, customizeDraft!, requestId, out _, customizeMasks, colorMask, reset));
     }
 
     private void SetCustomizeSubmissionStatus(bool accepted)

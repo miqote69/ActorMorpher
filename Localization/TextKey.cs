@@ -76,6 +76,7 @@ public enum TextKey
     GPoseRepresentation,
     NonHumanUnknown,
     RestoreOriginalState,
+    RestoreAllActorChanges,
     ApplyToYourself,
     ApplyToTarget,
     NoTargetSelected,
@@ -391,4 +392,5 @@ public enum TextKey
     CustomizeHexCopy,
     CustomizeInvalidHex,
     CustomizeFeaturesSection,
+    EquipmentResetHint,
 }

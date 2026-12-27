@@ -197,22 +197,34 @@ public sealed class ActorAppearancePersistence
 
     public AppearanceData? GetModel(LogicalActorKey actor) => GetState(getOwner()).Models.GetValueOrDefault(actor)?.Appearance;
 
-    internal CustomizeEditState CreateCustomizeDraft(ActorSnapshot actor, AppearanceData rendered)
-        => new(actor, rendered.Customize, rendered.CustomizeColors,
-            GetState(getOwner()).OriginalCustomize.GetValueOrDefault((actor.LogicalKey, actor.RepresentationKey)),
+    internal CustomizeCopyData? GetOriginalCustomize(ActorSnapshot actor, ReadOnlySpan<byte> fieldCustomize)
+    {
+        var originals = GetState(getOwner()).OriginalCustomize;
+        if (originals.TryGetValue((actor.LogicalKey, actor.RepresentationKey), out var saved))
+            return saved;
+        return actor.IsLocalPlayer && fieldCustomize.Length == 26
+            ? new CustomizeCopyData([.. fieldCustomize], []) : null;
+    }
+
+    internal CustomizeEditState CreateCustomizeDraft(ActorSnapshot actor, AppearanceData rendered,
+        ReadOnlySpan<byte> fieldCustomize = default)
+        => new(actor, rendered.Customize, rendered.CustomizeColors, GetOriginalCustomize(actor, fieldCustomize),
             rendered.ExtendedHeight, rendered.ExtendedBust);
 
     internal void RememberOriginalCustomize(CustomizeEditState draft)
         => GetState(getOwner()).OriginalCustomize.TryAdd((draft.Actor, draft.Representation), draft.GetOriginal());
 
-    internal void RebaseOriginalCustomize(ActorSnapshot actor, CustomizeCopyData? original)
+    internal CustomizeCopyData? RebaseOriginalCustomize(ActorSnapshot actor, CustomizeCopyData? original)
     {
         var originals = GetState(getOwner()).OriginalCustomize;
         var key = (actor.LogicalKey, actor.RepresentationKey);
+        if (actor.IsLocalPlayer && originals.TryGetValue(key, out var saved))
+            return saved;
         if (original is null)
             originals.Remove(key);
         else
             originals[key] = original;
+        return original;
     }
 
     internal bool HasLocalModelSearchAppearance(LogicalActorKey actor)
@@ -466,6 +478,72 @@ public sealed class ActorAppearancePersistence
                 OffhandDyes = weapons.Offhand is null ? appearance.OffhandDyes : weapons.OffhandDyes,
             };
         return actor.LocalWeaponJob.HasValue ? ForCurrentWeaponJob(absent, appearance).WithoutWeaponRequest() : appearance;
+    }
+
+    internal void RestoreEquipment(ActorSnapshot actor, EquipmentCopyData equipment)
+    {
+        var state = GetState(getOwner());
+        var key = actor.LogicalKey;
+        state.ModifiedActors.TryGetValue(key, out var modified);
+        var previousJob = modified?.Entry.Kind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc
+            ? modified.Entry.Current.ClassJob : (byte?)null;
+        var sameJob = previousJob is null || previousJob == actor.ClassJob;
+        if (!sameJob && state.Models.TryGetValue(key, out var previousModel))
+        {
+            // Unscoped player weapons still belong to the snapshot's job, not the new one.
+            state.Models[key] = previousModel with
+            {
+                MainhandJob = previousModel.MainhandJob ?? previousJob,
+                OffhandJob = previousModel.OffhandJob ?? previousJob,
+            };
+        }
+        var main = AllowsWeapon(state, actor, false);
+        var off = AllowsWeapon(state, actor, true);
+        AppearanceData ReplaceEquipment(AppearanceData saved, bool replaceHands = true) => equipment.ApplyTo(saved) with
+        {
+            Mainhand = replaceHands && main ? equipment.Mainhand : saved.Mainhand,
+            Offhand = replaceHands && off ? equipment.Offhand : saved.Offhand,
+            MainhandDyes = replaceHands && main ? equipment.MainhandDyes : saved.MainhandDyes,
+            OffhandDyes = replaceHands && off ? equipment.OffhandDyes : saved.OffhandDyes,
+            UsesGameHeadSettings = saved.UsesGameHeadSettings,
+        };
+
+        if (state.Models.TryGetValue(key, out var model))
+        {
+            state.Models[key] = model with { Appearance = ReplaceEquipment(model.Appearance) };
+            state.ColorOutfits[key] = equipment.Outfit;
+        }
+        else
+        {
+            state.ColorOutfits.Remove(key);
+            if (state.Weapons.TryGetValue(key, out var weapons))
+            {
+                if (main) weapons = weapons with { Mainhand = null, MainhandDyes = default, MainhandJob = null };
+                if (off) weapons = weapons with { Offhand = null, OffhandDyes = default, OffhandJob = null };
+                if (weapons.Mainhand is null && weapons.Offhand is null)
+                    state.Weapons.Remove(key);
+                else
+                    state.Weapons[key] = weapons;
+            }
+        }
+        if (!state.Models.ContainsKey(key) && !state.Weapons.ContainsKey(key))
+            state.ModifiedActors.Remove(key);
+        else if (modified is not null)
+        {
+            // Absent actors without a retained model use this snapshot when pinned again.
+            var entry = modified.Entry;
+            if (entry.Current.CurrentAppearance is { } saved)
+            {
+                var updated = ReplaceEquipment(saved, sameJob);
+                entry = entry with { Representations = [entry.Current with { CurrentAppearance = updated }] };
+            }
+            state.ModifiedActors[key] = modified with
+            {
+                Entry = entry,
+                AppearanceBeforeClearingSharedPins = modified.AppearanceBeforeClearingSharedPins is { } cached
+                    ? ReplaceEquipment(cached, sameJob) : null,
+            };
+        }
     }
 
     public void Restore(LogicalActorKey actor) => Restore(actor, null);

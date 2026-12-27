@@ -122,6 +122,8 @@ public sealed class CustomizeEditState
             renderedColors[color.Index] = new(color.R, color.G, color.B);
     }
 
+    internal void ClearRenderedColors() => renderedColors.Clear();
+
     public void SetColor(int index, Vector3 value)
     {
         var next = new CustomizeColorOverride(index, value.X, value.Y, value.Z);

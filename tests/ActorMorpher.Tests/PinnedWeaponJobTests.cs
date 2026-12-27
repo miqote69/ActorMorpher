@@ -117,6 +117,138 @@ public sealed class PinnedWeaponJobTests
         Assert.Equal(blue, pin.Appearance.OffhandDyes);
     }
 
+    [Theory]
+    [InlineData(Fisher)]
+    [InlineData(Miner)]
+    public void EquipmentRestorePreservesCustomizeOriginalsModelAndOtherJobWeapons(byte job)
+    {
+        var store = Store(new Configuration());
+        var state = new ActorAppearancePersistence();
+        var original = Appearance(Rod, 0);
+        var edited = original with
+        {
+            ModelCharaId = 72, ModelScale = 1.3f, ExtendedHeight = 141, ExtendedBust = 123,
+            Customize = original.Customize.SetItem(10, 77), CustomizeColors = [new(10, .1f, .2f, .3f)],
+        };
+        var fisher = Actor(Fisher, edited);
+        state.RememberOriginalCustomize(state.CreateCustomizeDraft(fisher.Current, original));
+        state.RecordModel(fisher.Current, edited, Fisher);
+        Assert.True(state.ReleaseModelSearchHeadSettings(fisher.Key, out _));
+        store.PinCurrent([fisher], _ => edited);
+        var active = Actor(job, Appearance(Pick, 33));
+        var armor = EquipmentDisplayFormatting.CreateHumanOutfit(original with
+            { Equipment = original.Equipment.SetItem(1, 0x100025UL) })!;
+        var equipment = EquipmentCopyData.FromOutfit(armor, Pick, 33, default, default);
+        state.RestoreEquipment(active.Current, equipment);
+        store.RestoreEquipment(active, equipment, job);
+
+        var retained = state.GetModel(fisher.Key)!;
+        Assert.True(state.HasLocalModelSearchAppearance(fisher.Key));
+        Assert.True(retained.UsesGameHeadSettings);
+        Assert.Equal(original.Customize, state.CreateCustomizeDraft(active.Current, retained).Original);
+        Assert.True(store.TryGetAppearance(active, out var pin));
+        foreach (var saved in new[] { retained, pin })
+        {
+            Assert.Equal(edited.ModelCharaId, saved.ModelCharaId);
+            Assert.Equal(edited.ModelScale, saved.ModelScale);
+            Assert.Equal(edited.Customize, saved.Customize);
+            Assert.Equal(edited.CustomizeColors, saved.CustomizeColors);
+            Assert.Equal(edited.ExtendedHeight, saved.ExtendedHeight);
+            Assert.Equal(edited.ExtendedBust, saved.ExtendedBust);
+            Assert.Equal(0x100025UL, saved.Equipment[1]);
+            Assert.Equal(job == Fisher ? Pick : Rod, saved.Mainhand);
+            Assert.Equal(job == Fisher ? 33UL : 0UL, saved.Offhand);
+            Assert.Equal(job == Fisher ? default : edited.MainhandDyes, saved.MainhandDyes);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public void EquipmentRestoreOnAnotherJobDoesNotCopyItsOffhandIntoAnAbsentPin(bool hasModel, bool local)
+    {
+        var config = new Configuration();
+        var store = Store(config);
+        var state = new ActorAppearancePersistence(() => 1, store.GetWeaponPinScope);
+        var saved = Appearance(Rod, 0);
+        var fisher = Actor(Fisher, saved).Current with { IsLocalPlayer = local };
+        if (hasModel) state.RecordModel(fisher, saved);
+        state.RecordWeapon(fisher, false, Rod, saved.MainhandDyes);
+        var game = Appearance(Pick, 33) with { Equipment = saved.Equipment.SetItem(1, 0x100025UL) };
+        var miner = Actor(Miner, game).Current with { IsLocalPlayer = local };
+        var armor = EquipmentDisplayFormatting.CreateHumanOutfit(game)!;
+        state.RestoreEquipment(miner, EquipmentCopyData.FromOutfit(armor, Pick, 33, default, new(null, new(0, 0, 1))));
+        var current = state.GetCreateAppearance(miner, 0, out _)!;
+        Assert.Null(current.Mainhand);
+        Assert.Null(current.Offhand);
+        Assert.Equal(default, current.MainhandDyes);
+        Assert.Equal(default, current.OffhandDyes);
+
+        Assert.Equal((1, 0), Plugin.PinModifiedActors(store, state, [], _ => false,
+            _ => throw new InvalidOperationException()));
+        var pin = Assert.Single(config.PinnedOutfitsByCharacter[1]);
+        Assert.Equal(Fisher, pin.WeaponClassJob);
+        Assert.Equal(game.Equipment[1], pin.Appearance!.Equipment[1]);
+        Assert.Equal(saved.Offhand, pin.Appearance.Offhand);
+        Assert.Equal(saved.OffhandDyes, pin.Appearance.OffhandDyes);
+        Assert.Equal(saved.Mainhand, pin.Appearance.Mainhand);
+        Assert.Equal(saved.MainhandDyes, pin.Appearance.MainhandDyes);
+    }
+
+    [Fact]
+    public void EquipmentRestoreKeepsRestoredArmorAndOffhandWhenRepinningAnAbsentActor()
+    {
+        var config = new Configuration();
+        var store = Store(config);
+        var state = new ActorAppearancePersistence(() => 1, store.GetWeaponPinScope);
+        var fisher = Actor(Fisher, Appearance(Rod, 0)).Current;
+        var original = Appearance(Pick, 33) with { MainhandDyes = default };
+        var miner = Actor(Miner, original).Current;
+        var armor = EquipmentDisplayFormatting.CreateHumanOutfit(original)!;
+        var changed = original with
+        {
+            Equipment = original.Equipment.SetItem(1, 0x100025UL),
+            Offhand = 99, OffhandDyes = new(null, new(0, 0, 1)),
+        };
+        state.RecordWeapon(fisher, false, Rod, fisher.CurrentAppearance!.MainhandDyes);
+        state.RecordWeapon(miner, true, 99, changed.OffhandDyes);
+        state.Outfits.SetDesired(miner.LogicalKey, armor, EquipmentDisplayFormatting.CreateHumanOutfit(changed)!);
+        var edited = miner with { CurrentAppearance = changed };
+        state.RecordWeapon(edited, true, 100);
+        state.Outfits.CompleteRestore(miner.LogicalKey);
+        state.RestoreEquipment(edited, EquipmentCopyData.FromOutfit(armor, Pick, 33, default, default));
+        Assert.Equal(Rod, state.GetCreateAppearance(fisher, 0, out _)!.Mainhand);
+
+        Assert.Equal((1, 0), Plugin.PinModifiedActors(store, state, [], _ => false,
+            _ => throw new InvalidOperationException()));
+        var pin = Assert.Single(config.PinnedOutfitsByCharacter[1]);
+        Assert.Equal(Miner, pin.WeaponClassJob);
+        Assert.Equal(original.Equipment[1], pin.Appearance!.Equipment[1]);
+        Assert.Equal(original.Offhand, pin.Appearance.Offhand);
+        Assert.Equal(default, pin.Appearance.OffhandDyes);
+        Assert.Equal(original.Customize, pin.Appearance.Customize);
+        Assert.Null(pin.Appearance.Mainhand);
+    }
+
+    [Fact]
+    public void EquipmentRestoreClearsOnlyTheCurrentJobsPartialWeaponEditWithoutCreatingAModel()
+    {
+        var state = new ActorAppearancePersistence();
+        var fisher = Actor(Fisher, Appearance(Rod, 0)).Current;
+        var miner = Actor(Miner, Appearance(Pick, 33)).Current;
+        state.RecordWeapon(fisher, false, Rod);
+        state.RecordWeapon(miner, true, 99);
+        var armor = EquipmentDisplayFormatting.CreateHumanOutfit(miner.CurrentAppearance!)!;
+        var equipment = EquipmentCopyData.FromOutfit(armor, Pick, 33, default, default);
+        state.RestoreEquipment(miner, equipment);
+        Assert.Null(state.GetModel(miner.LogicalKey));
+        Assert.Equal(Rod, state.GetCreateAppearance(fisher, 0, out _)!.Mainhand);
+        Assert.Null(state.GetCreateAppearance(miner, 0, out _)!.Offhand);
+        state.RestoreEquipment(fisher, equipment);
+        Assert.Null(state.GetCreateAppearance(fisher, 0, out _));
+    }
+
     [Fact]
     public void ResettingCustomizeAfterAJobChangeCapturesTheNewWeaponsWhenPromotingAPartialEdit()
     {

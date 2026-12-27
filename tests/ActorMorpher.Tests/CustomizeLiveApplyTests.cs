@@ -11,6 +11,28 @@ namespace ActorMorpher.Tests;
 
 public sealed class CustomizeLiveApplyTests
 {
+    [Theory]
+    [InlineData(true, false, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    public void OnlyPartialEditsOnTheSameRepresentationKeepQueuedPlayerReset(bool partial, bool changeTarget, bool rebuild)
+    {
+        var queue = new CustomizeLiveApplyQueue();
+        var reset = Request(1) with { IsPlayerCustomizeReset = true };
+        var next = Request(2);
+        if (partial) next = next with { CustomizeMasks = new byte[26].ToImmutableArray().SetItem(3, 0xff), ColorMask = 0 };
+        if (changeTarget) next = next with { Representation = next.Representation with { ObjectIndex = 202 } };
+        queue.Submit(reset, _ => true, _ => throw new InvalidOperationException());
+        queue.Submit(next, _ => true, _ => throw new InvalidOperationException());
+        var dispatched = new List<CustomizeLiveRequest>();
+        queue.Process(_ => false, request => { dispatched.Add(request); return true; });
+        var actual = Assert.Single(dispatched);
+        Assert.Equal(rebuild, actual.IsPlayerCustomizeReset);
+        Assert.Equal(next.RequestId, actual.RequestId);
+        Assert.Equal(next.Customize[3], actual.Customize[3]);
+        Assert.Equal(rebuild ? reset.Customize[4] : next.Customize[4], actual.Customize[4]);
+    }
+
     [Fact]
     public void ContinuousEditsDispatchFirstAndLatestWithoutRepeatingAtIdle()
     {

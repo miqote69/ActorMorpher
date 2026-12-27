@@ -2,8 +2,12 @@ using System;
 using System.Linq;
 using System.Runtime.InteropServices;
 using ActorMorpher;
+using ActorMorpher.Actors;
 using ActorMorpher.Appearance;
+using ActorMorpher.BulkOutfit;
 using ActorMorpher.Interop;
+using Dalamud.Game.ClientState.Objects.Enums;
+using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using Xunit;
 
@@ -11,6 +15,164 @@ namespace ActorMorpher.Tests;
 
 public sealed unsafe class HumanHeadInputOverrideTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CharacterResetUsesSelectedArmorDuringSetupWithoutChangingOrdinaryApply(bool reset)
+    {
+        using var f = new NativeInputs();
+        var selected = Payload(456) with { IsPlayerCustomizeReset = reset };
+        var before = f.DataBytes();
+        var pending = f.PendingBytes();
+        HumanHeadInputOverride.Invoke(selected, () => HumanHeadInputOverride.Dispatch(f.Human, f.Data, (_, data) =>
+        {
+            for (var slot = 0; slot < 10; ++slot)
+                Assert.Equal(reset ? selected.Equipment[slot] : 0UL, ((Human.DrawData*)data)->Equipments[slot].Value);
+            return 1;
+        }));
+        for (var slot = 0; slot < (reset ? 10 : 1); ++slot)
+            BitConverter.GetBytes(selected.Equipment[slot]).CopyTo(pending, slot * 32);
+        Assert.Equal(pending, f.PendingBytes());
+        Assert.Equal(before, f.DataBytes());
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void ExplicitPlayerRestoreSuppliesFieldCustomizeAndArmorOnlyToFirstSetup(bool gpose, bool fail)
+    {
+        var player = new ActorSnapshot(new(0, 1, 1, 0, ObjectKind.Pc, 30),
+            new((ushort)(gpose ? 201 : 0), gpose ? 2UL : 1UL, 1, gpose, 30),
+            "Player", ObjectKind.Pc, 0, 0, 1, 1, 1, 1, 1, true);
+        Assert.True(Plugin.UseFieldCustomizeForRestore(player, false));
+        Assert.False(Plugin.UseFieldCustomizeForRestore(player, true));
+        Assert.False(Plugin.UseFieldCustomizeForRestore(player with { IsLocalPlayer = false }, false));
+        Assert.False(Plugin.UseFieldCustomizeForRestore(player with { ObjectKind = ObjectKind.EventNpc }, false));
+
+        using var f = new NativeInputs();
+        var field = Enumerable.Repeat((byte)11, 26).ToArray();
+        Character source = default;
+        source.DrawData.IsHatHidden = gpose;
+        for (var slot = 0; slot < 10; slot++)
+            source.DrawData.EquipmentModelIds[slot] = slot == 4 ? default : new EquipmentModelId
+                { Id = (ushort)(900 + slot), Variant = 2, Stain0 = 7, Stain1 = 33 };
+        var backing = source.DrawData.EquipmentModelIds.ToArray();
+        var equipment = NativeRedrawBackend.RestoreEquipment(&source, null);
+        for (var slot = 0; slot < 10; slot++)
+            Assert.Equal(slot == 0 && gpose ? 0UL : backing[slot].Value, equipment[slot]);
+        var replacement = Enumerable.Repeat((byte)72, 26).ToArray();
+        new Span<byte>((void*)f.Data, sizeof(Human.DrawData)).Fill(0x6B);
+        replacement.CopyTo(new Span<byte>((void*)f.Data, 26));
+        var before = f.DataBytes();
+        var pending = f.PendingBytes();
+        f.Flags = 1u << 15;
+        var failure = new InvalidOperationException("setup failed");
+        var seen = 0;
+        byte Setup(bool restore) => HumanHeadInputOverride.Dispatch(f.Human, f.Data, (_, data) =>
+        {
+            Assert.Equal(restore ? field : replacement, new ReadOnlySpan<byte>((void*)data, 26).ToArray());
+            if (restore)
+            {
+                ++seen;
+                Assert.Equal(equipment, ((Human.DrawData*)data)->Equipments.ToArray().Select(item => item.Value));
+                if (fail) throw failure;
+                // A setter in Setup has substituted every slot, including empty slots.
+                for (var slot = 0; slot < 10; ++slot)
+                    *(ulong*)(((Human*)f.Human)->ChangedEquipData + slot * 32) = 0xFFFF;
+            }
+            else Assert.Equal(before, f.DataBytes());
+            return 1;
+        });
+        void Enable() => NativeDrawObjectInjector.InvokeLocalRestore(player, 0x1000, field, equipment, () =>
+        {
+            using var targetDraw = new NativeDrawObjectInjector.RestoreDrawScope(0x1000);
+            NativeDrawObjectInjector.InvokeGameCreate(() =>
+            {
+                NativeDrawObjectInjector.InvokeGameCreate(() => Setup(false));
+                Setup(true);
+                return Setup(false);
+            });
+            NativeDrawObjectInjector.InvokeGameCreate(() => Setup(false));
+        });
+        if (fail) Assert.Same(failure, Assert.Throws<InvalidOperationException>(Enable));
+        else Enable();
+        NativeDrawObjectInjector.InvokeGameCreate(() => Setup(false));
+        Assert.Equal(1, seen);
+        Assert.Equal(before, f.DataBytes());
+        Assert.Equal(backing, source.DrawData.EquipmentModelIds.ToArray());
+        if (!fail)
+            for (var slot = 0; slot < 10; ++slot)
+                BitConverter.GetBytes(equipment[slot]).CopyTo(pending, slot * 32);
+        Assert.Equal(pending, f.PendingBytes());
+        Assert.Equal((1u << 15) | (fail ? 0u : 0x3ffu), f.Flags);
+    }
+
+    [Fact]
+    public void MissingPendingBufferStillRunsSetupAndRestoresItsInput()
+    {
+        using var f = new NativeInputs();
+        ((Human*)f.Human)->ChangedEquipData = null;
+        var before = f.DataBytes();
+        var request = Payload(456);
+        Assert.Equal((nint)7, HumanHeadInputOverride.Invoke(request, () =>
+            HumanHeadInputOverride.Dispatch(f.Human, f.Data, (_, data) =>
+            {
+                Assert.Equal(456UL, ((Human.DrawData*)data)->Equipments[0].Value);
+                return 7;
+            }), restoreEquipment: true));
+        Assert.Equal(before, f.DataBytes());
+        Assert.Equal(0xA0u, f.Flags);
+    }
+
+    [Fact]
+    public void ExplicitRestoreKeepsPreviouslyRestoredBulkOriginalOverFieldArmor()
+    {
+        Character source = default;
+        source.DrawData.IsHatHidden = true;
+        var original = OutfitData.Create(Enumerable.Repeat(new ArmorAppearance(41, 3, 7, 8), 10),
+            FacewearAppearance.Unavailable, true, false);
+        Assert.Equal(original.Equipment.Select(ActorRegistry.ToEquipmentModelValue),
+            NativeRedrawBackend.RestoreEquipment(&source, original));
+        Assert.Equal(0UL, NativeRedrawBackend.RestoreEquipment(&source, original with { HatVisible = false })[0]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EarlierUnrelatedDrawCannotConsumeLocalRestoreEvenOnException(bool fail)
+    {
+        using var f = new NativeInputs();
+        var player = new ActorSnapshot(new(0, 1, 1, 0, ObjectKind.Pc, 30), new(0, 1, 1, false, 30),
+            "Player", ObjectKind.Pc, 0, 0, 1, 1, 1, 1, 1, true);
+        var field = Enumerable.Repeat((byte)11, 26).ToArray();
+        var before = f.DataBytes();
+        var error = new InvalidOperationException("other actor");
+        void OtherDraw()
+        {
+            using var other = new NativeDrawObjectInjector.RestoreDrawScope(0x2000);
+            NativeDrawObjectInjector.InvokeGameCreate(() => HumanHeadInputOverride.Dispatch(f.Human, f.Data, (_, _) =>
+            {
+                Assert.Equal(before, f.DataBytes());
+                if (fail) throw error;
+                return 1;
+            }));
+        }
+        NativeDrawObjectInjector.InvokeLocalRestore(player, 0x1000, field, Enumerable.Repeat(101UL, 10).ToArray(), () =>
+        {
+            using var target = new NativeDrawObjectInjector.RestoreDrawScope(0x1000);
+            if (fail) Assert.Same(error, Assert.Throws<InvalidOperationException>(OtherDraw));
+            else OtherDraw();
+            NativeDrawObjectInjector.InvokeGameCreate(() => HumanHeadInputOverride.Dispatch(f.Human, f.Data, (_, _) =>
+            {
+                Assert.Equal(field, f.DataBytes().Take(26));
+                Assert.Equal(101UL, ((Human.DrawData*)f.Data)->Equipments[1].Value);
+                return 1;
+            }));
+        });
+        Assert.Equal(before, f.DataBytes());
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

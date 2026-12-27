@@ -18,16 +18,171 @@ namespace ActorMorpher.Tests;
 public sealed partial class CustomizeModelApplyTests
 {
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ExplicitPlayerResetRebuildsColorsWithIdenticalBytesAndKeepsPinnedOutfit(bool managedColors)
+    {
+        using var client = new PlayerServices();
+        using var fixture = new Fixture();
+        var rendered = fixture.Desired with
+        {
+            Equipment = fixture.Desired.Equipment.SetItem(1, 0x100025), Mainhand = Rod,
+            CustomizeColors = managedColors ? fixture.Desired.CustomizeColors : [],
+        };
+        var player = LocalCopy(rendered) with { IsLocalPlayer = true, ClassJob = Fisher };
+        PublishSnapshot(fixture, player);
+        var pins = new PinnedOutfitStore(new Configuration(), () => { }, () => 1);
+        Set(fixture.Plugin, "pinnedOutfitStore", pins);
+        Assert.Equal((1, 0), pins.PinCurrent(fixture.Registry.Entries, _ => rendered));
+        var state = Get<ActorAppearancePersistence>(fixture.Plugin, "appearancePersistence");
+        var draft = state.CreateCustomizeDraft(player, rendered, rendered.Customize.AsSpan());
+        draft.UpdateRenderedColors([new(10, .8f, .5f, .3f)]);
+        draft.Reset();
+
+        // Hold dispatch while a prior redraw completes. Native capture is replaced by its rendered descriptor.
+        Assert.True(fixture.Service.TryApply(player, rendered, out _, out _));
+        Assert.True(fixture.Plugin.TryApplyCustomize(player, draft, Guid.NewGuid(), out _, reset: true));
+        Assert.Null(draft.GetColor(10));
+        var queue = Get<CustomizeLiveApplyQueue>(fixture.Plugin, "pendingCustomizeEdits");
+        fixture.Finish();
+        var initialDraws = fixture.Backend.EnableCount;
+        queue.Process(fixture.Service.IsPending, request =>
+        {
+            var desired = request.CreateAppearance(rendered).WithCapturedWeaponJob(player.LocalWeaponJob);
+            Assert.Equal<byte>(rendered.Customize, desired.Customize);
+            Assert.True(desired.IsPlayerCustomizeReset);
+            Assert.False(request.CanApplyColorsDirectly(rendered, desired));
+            Assert.False(CustomizeLiveRequest.CanApplyCustomizeDirectly(rendered, desired));
+            Assert.True(fixture.Service.TryApply(player, desired, out var operation, out _));
+            Get<Dictionary<Guid, Guid>>(fixture.Plugin, "customizeOperations").Add(operation, request.RequestId);
+            return true;
+        });
+        fixture.Finish();
+        Assert.True(fixture.Service.LastSucceeded);
+        Assert.Equal(initialDraws + 1, fixture.Backend.EnableCount);
+        Assert.True(fixture.Backend.Rendered!.IsPlayerCustomizeReset);
+        var entry = Assert.Single(fixture.Registry.Entries);
+        Assert.True(pins.TryGetAppearance(entry, out var pinned));
+        foreach (var appearance in new[] { entry.Current.CurrentAppearance!, pinned, state.GetModel(player.LogicalKey)! })
+        {
+            Assert.False(appearance.IsPlayerCustomizeReset);
+            Assert.Empty(appearance.CustomizeColors);
+            Assert.Equal<ulong>(rendered.Equipment, appearance.Equipment);
+            Assert.Equal(rendered.Mainhand, appearance.Mainhand);
+        }
+    }
+
+    [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, true)]
+    public void OnlyExplicitLocalPlayerResetReachesTheRedrawQueue(bool local, bool reset, bool rebuild)
+    {
+        using var fixture = new Fixture();
+        var actor = local ? LocalCopy(fixture.Desired) with { IsLocalPlayer = true } : fixture.Actor;
+        if (local) PublishSnapshot(fixture, actor);
+        var appearance = actor.CurrentAppearance!;
+        var draft = new CustomizeEditState(actor, appearance.Customize, appearance.CustomizeColors);
+        Assert.True(fixture.Service.TryApply(actor, appearance, out _, out _));
+        Assert.True(fixture.Plugin.TryApplyCustomize(actor, draft, Guid.NewGuid(), out _, reset: reset));
+        var queued = Get<CustomizeLiveApplyQueue>(fixture.Plugin, "pendingCustomizeEdits")
+            .GetLatest(actor.LogicalKey, actor.RepresentationKey)!;
+        Assert.Equal(rebuild, queued.IsPlayerCustomizeReset);
+        Assert.Equal(!rebuild, queued.CanApplyColorsDirectly(appearance));
+        Assert.Equal(!rebuild, CustomizeLiveRequest.CanApplyCustomizeDirectly(appearance, queued.CreateAppearance(appearance)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ResetAfterReloadUsesFieldPlayerAndKeepsPinnedEquipment(bool gpose)
+    {
+        using var client = new PlayerServices();
+        using var fixture = new Fixture();
+        var fieldCustomize = fixture.Actor.CurrentAppearance!.Customize;
+        var rendered = fixture.Desired with { Equipment = fixture.Desired.Equipment.SetItem(1, 0x100025), Mainhand = Rod };
+        var player = LocalCopy(rendered) with { IsLocalPlayer = true, ClassJob = Fisher };
+        if (!gpose) player = player with { RepresentationKey = new(0, 101, 102, false, 30) };
+        PublishSnapshot(fixture, player);
+        var pins = new PinnedOutfitStore(new Configuration(), () => { }, () => 1);
+        Set(fixture.Plugin, "pinnedOutfitStore", pins);
+        Assert.Equal((1, 0), pins.PinCurrent(fixture.Registry.Entries, _ => rendered));
+
+        // The plugin was reloaded with an existing morph. No model application precedes Reset.
+        var state = Get<ActorAppearancePersistence>(fixture.Plugin, "appearancePersistence");
+        var draft = state.CreateCustomizeDraft(player, rendered, fieldCustomize.AsSpan());
+        Assert.Equal<byte>(rendered.Customize, draft.ToCustomize());
+        draft.Reset();
+        var request = new CustomizeLiveRequest(Guid.NewGuid(), draft.Actor, draft.Representation,
+            draft.ToCustomize(), draft.ToColorOverrides(), ExtendedHeight: draft.ExtendedHeight, ExtendedBust: draft.ExtendedBust);
+        var desired = request.CreateAppearance(rendered).WithCapturedWeaponJob(player.LocalWeaponJob);
+        Assert.True(fixture.Service.TryApply(player, desired, out var operation, out _));
+        Get<Dictionary<Guid, Guid>>(fixture.Plugin, "customizeOperations").Add(operation, request.RequestId);
+        fixture.Finish();
+        Assert.True(fixture.Service.LastSucceeded);
+        var entry = Assert.Single(fixture.Registry.Entries);
+        Assert.True(pins.TryGetAppearance(entry, out var pinned));
+        foreach (var appearance in new[] { entry.Current.CurrentAppearance!, pinned })
+        {
+            Assert.Equal<byte>(fieldCustomize, appearance.Customize);
+            Assert.Empty(appearance.CustomizeColors);
+            Assert.Equal<ulong>(rendered.Equipment, appearance.Equipment);
+            Assert.Equal(rendered.Mainhand, appearance.Mainhand);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LocalModelResetRestoresPlayerCustomizationAndKeepsAppliedEquipment(bool reopen)
+    {
+        using var client = new PlayerServices();
+        using var fixture = new Fixture();
+        var original = fixture.Actor.CurrentAppearance! with
+        {
+            Customize = fixture.Actor.CurrentAppearance!.Customize.SetItem(3, 100).SetItem(23, 0),
+            CustomizeColors = [new CustomizeColorOverride(8, .4f, .5f, .6f)],
+            ExtendedHeight = 140, ExtendedBust = -20,
+        };
+        var player = LocalCopy(original) with
+        {
+            RepresentationKey = new(0, 101, 102, false, 30), IsLocalPlayer = true, ClassJob = Fisher,
+        };
+        PublishSnapshot(fixture, player);
+        var state = Get<ActorAppearancePersistence>(fixture.Plugin, "appearancePersistence");
+        Set(fixture.Window, "customizeDraft", state.CreateCustomizeDraft(player, original));
+        var model = fixture.Desired with { Equipment = original.Equipment.SetItem(1, 0x100025), Mainhand = Rod };
+        Assert.True(fixture.Plugin.TryApplyModelToLocalPlayer(fixture.Model with { ModelAppearance = model }, out _));
+        fixture.Finish();
+        Assert.True(fixture.Service.LastSucceeded);
+        var current = Assert.Single(fixture.Registry.Entries).Current;
+        var applied = current.CurrentAppearance!;
+        var draft = reopen ? state.CreateCustomizeDraft(current, applied, applied.Customize.AsSpan())
+            : Get<CustomizeEditState>(fixture.Window, "customizeDraft");
+        Assert.Equal<byte>(model.Customize, draft.ToCustomize());
+        draft.Reset();
+        var request = new CustomizeLiveRequest(Guid.NewGuid(), draft.Actor, draft.Representation,
+            draft.ToCustomize(), draft.ToColorOverrides(), ExtendedHeight: draft.ExtendedHeight, ExtendedBust: draft.ExtendedBust);
+        var reset = state.ResolveCustomizeEquipment(current, request.CreateAppearance(applied) with { UsesRetainedPlayerEquipment = true });
+        Assert.Equal<byte>(original.Customize, reset.Customize);
+        Assert.Equal<CustomizeColorOverride>(original.CustomizeColors, reset.CustomizeColors);
+        Assert.Equal(original.ExtendedHeight, reset.ExtendedHeight);
+        Assert.Equal(original.ExtendedBust, reset.ExtendedBust);
+        Assert.Equal<ulong>(model.Equipment, reset.Equipment);
+        Assert.Equal(model.Mainhand, reset.Mainhand);
+    }
+
+    [Theory]
     [InlineData(3)]
     [InlineData(23)]
     public void ModelSearchCompletionRebasesDraftBeforeHeightOrBustEdit(int index)
     {
         using var fixture = new Fixture();
         Assert.True(fixture.Plugin.TryApplyModel(fixture.Actor.LogicalKey, fixture.Model, out var operation, out _));
-        Assert.Contains(operation, Get<HashSet<Guid>>(fixture.Plugin, "modelSearchOperations"));
+        Assert.Contains(operation, Get<Dictionary<Guid, CustomizeCopyData?>>(fixture.Plugin, "modelSearchOperations").Keys);
         fixture.Finish();
         Assert.NotNull(Get<CustomizeEditState>(fixture.Window, "customizeDraft"));
-        Assert.DoesNotContain(operation, Get<HashSet<Guid>>(fixture.Plugin, "modelSearchOperations"));
+        Assert.DoesNotContain(operation, Get<Dictionary<Guid, CustomizeCopyData?>>(fixture.Plugin, "modelSearchOperations").Keys);
         var published = fixture.Registry.Entries.Single().Current;
         Assert.Equal(fixture.Desired, published.CurrentAppearance);
         // Native begin-edit capture is outside this isolated test. Exercise the same rendered
@@ -244,7 +399,7 @@ public sealed partial class CustomizeModelApplyTests
             Set(Plugin, "actorRegistry", Registry);
             Set(Plugin, "npcEquipmentGroups", new NpcEquipmentGroups([]));
             Set(Plugin, "mainWindow", Window);
-            Set(Plugin, "modelSearchOperations", new HashSet<Guid>());
+            Set(Plugin, "modelSearchOperations", new Dictionary<Guid, CustomizeCopyData?>());
             Set(Plugin, "customizeOperations", new Dictionary<Guid, Guid>());
             Set(Plugin, "pendingCustomizeEdits", new CustomizeLiveApplyQueue());
             Set(Plugin, "equipmentCopyOperations", new Dictionary<Guid, (EquipmentCopyData, OutfitData?)>());

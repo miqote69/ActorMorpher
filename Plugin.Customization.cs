@@ -8,6 +8,11 @@ public sealed partial class Plugin
     private readonly CustomizeLiveApplyQueue pendingCustomizeEdits = new();
     internal event Action<Guid, bool>? CustomizeOperationCompleted;
 
+    // A draw object can still show a morph after reload. Even in GPose, read the field player's backing data.
+    private static ReadOnlySpan<byte> FieldPlayerCustomize(ActorSnapshot actor)
+        => actor.IsLocalPlayer && ObjectTable.LocalPlayer is { Address: not 0 } player
+            ? player.Customize : default;
+
     public bool TryBeginCustomizeEdit(ActorSnapshot target, out CustomizeEditState draft, out string message)
     {
         draft = null!;
@@ -17,7 +22,7 @@ public sealed partial class Plugin
             message = "The selected actor's character customization is not available.";
             return false;
         }
-        draft = appearancePersistence.CreateCustomizeDraft(current, appearance);
+        draft = appearancePersistence.CreateCustomizeDraft(current, appearance, FieldPlayerCustomize(current));
         message = string.Empty;
         return true;
     }
@@ -54,7 +59,8 @@ public sealed partial class Plugin
     }
 
     public bool TryApplyCustomize(ActorSnapshot selectedTarget, CustomizeEditState draft,
-        Guid requestId, out string message, ImmutableArray<byte> customizeMasks = default, uint colorMask = uint.MaxValue)
+        Guid requestId, out string message, ImmutableArray<byte> customizeMasks = default, uint colorMask = uint.MaxValue,
+        bool reset = false)
     {
         if (!draft.Matches(selectedTarget))
         {
@@ -62,8 +68,11 @@ public sealed partial class Plugin
             return false;
         }
         restoreStatus = string.Empty;
+        var playerReset = reset && selectedTarget.IsLocalPlayer
+            && selectedTarget.ObjectKind == Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc;
+        if (playerReset) draft.ClearRenderedColors();
         var accepted = pendingCustomizeEdits.Submit(new(requestId, draft.Actor, draft.Representation,
-            draft.ToCustomize(), draft.ToColorOverrides(), customizeMasks, colorMask, draft.ExtendedHeight, draft.ExtendedBust),
+            draft.ToCustomize(), draft.ToColorOverrides(), customizeMasks, colorMask, draft.ExtendedHeight, draft.ExtendedBust, playerReset),
             appearanceApplyService.IsPending, DispatchCustomizeEdit);
         if (accepted && draft.HasChanges)
             appearancePersistence.RememberOriginalCustomize(draft);
@@ -145,7 +154,7 @@ public sealed partial class Plugin
 internal sealed record CustomizeLiveRequest(Guid RequestId, LogicalActorKey Actor, ActorRepresentationKey Representation,
     ImmutableArray<byte> Customize, ImmutableArray<CustomizeColorOverride> Colors,
     ImmutableArray<byte> CustomizeMasks = default, uint ColorMask = uint.MaxValue, int? ExtendedHeight = null,
-    int? ExtendedBust = null)
+    int? ExtendedBust = null, bool IsPlayerCustomizeReset = false)
 {
     internal bool ChangesHeight => CustomizeMasks.IsDefault || CustomizeMasks[3] != 0;
     internal bool ChangesBust => CustomizeMasks.IsDefault || CustomizeMasks[23] != 0;
@@ -164,7 +173,7 @@ internal sealed record CustomizeLiveRequest(Guid RequestId, LogicalActorKey Acto
             : current.CustomizeColors.Where(color => (ColorMask & (1u << color.Index)) == 0)
                 .Concat(Colors.Where(color => (ColorMask & (1u << color.Index)) != 0))
                 .OrderBy(color => color.Index).ToImmutableArray();
-        return current with { Customize = customize, CustomizeColors = colors,
+        return current with { Customize = customize, CustomizeColors = colors, IsPlayerCustomizeReset = IsPlayerCustomizeReset,
             ExtendedHeight = ChangesHeight ? ExtendedHeight : current.ExtendedHeight,
             ExtendedBust = ChangesBust ? ExtendedBust : current.ExtendedBust };
     }
@@ -172,7 +181,7 @@ internal sealed record CustomizeLiveRequest(Guid RequestId, LogicalActorKey Acto
     internal bool CanApplyColorsDirectly(AppearanceData current, AppearanceData? desired = null)
     {
         desired ??= CreateAppearance(current);
-        return desired.ExtendedHeight == current.ExtendedHeight
+        return !desired.IsPlayerCustomizeReset && desired.ExtendedHeight == current.ExtendedHeight
             && desired.ExtendedBust == current.ExtendedBust
             && desired.Customize.AsSpan().SequenceEqual(current.Customize.AsSpan())
             && current.CustomizeColors.All(previous => desired.CustomizeColors.Any(next => next.Index == previous.Index));
@@ -180,6 +189,8 @@ internal sealed record CustomizeLiveRequest(Guid RequestId, LogicalActorKey Acto
 
     internal static bool CanApplyCustomizeDirectly(AppearanceData current, AppearanceData desired)
     {
+        // The game must rebuild the player's color buffers even if every palette byte is unchanged.
+        if (desired.IsPlayerCustomizeReset) return false;
         // These fields change the skeleton/model family; other Customize fields can
         // be updated on the existing Human without DisableDraw/Create.
         ReadOnlySpan<int> redrawFields = [0, 1, 2, 4, 5];
@@ -217,6 +228,8 @@ internal sealed class CustomizeLiveApplyQueue
             request = request with
             {
                 Customize = customize,
+                IsPlayerCustomizeReset = request.IsPlayerCustomizeReset
+                    || (!request.CustomizeMasks.IsDefault && previous.IsPlayerCustomizeReset),
                 ExtendedHeight = request.ChangesHeight ? request.ExtendedHeight : previous.ExtendedHeight,
                 ExtendedBust = request.ChangesBust ? request.ExtendedBust : previous.ExtendedBust,
                 Colors = colors,
