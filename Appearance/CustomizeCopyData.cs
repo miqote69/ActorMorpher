@@ -32,4 +32,21 @@ public sealed class CustomizeCopyData
     internal AppearanceData ApplyTo(AppearanceData appearance)
         => appearance with { Customize = Customize, CustomizeColors = CustomizeColors,
             ExtendedHeight = ExtendedHeight, ExtendedBust = ExtendedBust };
+
+    private static bool IsScaleColor(CustomizeColorOverride color)
+        => color.IsScale;
+
+    // Explicit copy/paste includes scale colors. Automatic NPC sharing never owns them.
+    internal CustomizeCopyData ForNpcSharing()
+        => !CustomizeColors.IsDefaultOrEmpty && CustomizeColors.Any(IsScaleColor)
+            ? new(Customize, CustomizeColors.RemoveAll(IsScaleColor), ExtendedHeight, ExtendedBust)
+            : this;
+
+    internal AppearanceData ApplySharedTo(AppearanceData target)
+    {
+        var applied = ForNpcSharing().ApplyTo(target);
+        if (Customize is not [6, ..] || target.Customize is not [6, ..]
+            || !target.CustomizeColors.Any(IsScaleColor)) return applied;
+        return applied with { CustomizeColors = applied.CustomizeColors.AddRange(target.CustomizeColors.Where(IsScaleColor)) };
+    }
 }

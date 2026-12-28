@@ -13,6 +13,7 @@ public sealed partial class MainWindow
     private int customizeCategory;
     private int customizeColorIndex = 8;
     private int customizeColorMode;
+    internal ActorSnapshot? ScalePanelActor { get; set; }
     private string customizeStatus = string.Empty;
     private Guid? customizeOperation;
     private bool? customizeSucceeded;
@@ -103,10 +104,12 @@ public sealed partial class MainWindow
         if (customizeCategory == 2)
             CustomizeEditor.DrawHairHeader(customizeDraft, plugin.CustomizeCatalog, key => T(key));
         var footerWidth = ImGui.GetContentRegionAvail().X;
+        var status = customizeCategory == 3 && customizeColorIndex == CustomizeColorOverride.Scales
+            && plugin.ScaleStatus(current.RepresentationKey) is { } scaleStatus ? T(scaleStatus) : customizeStatus;
         var resetRow = MeasureResetRow(footerWidth, TextKey.CustomizeRealtimeHint);
         var footer = 3 * ImGui.GetStyle().ItemSpacing.Y + 2 + resetRow.Height
-            + (!string.IsNullOrEmpty(customizeStatus)
-                ? ImGui.CalcTextSize(customizeStatus, false, Math.Max(1, footerWidth)).Y + ImGui.GetStyle().ItemSpacing.Y : 0);
+            + (!string.IsNullOrEmpty(status)
+                ? ImGui.CalcTextSize(status, false, Math.Max(1, footerWidth)).Y + ImGui.GetStyle().ItemSpacing.Y : 0);
         var colors = customizeCategory == 3;
         if (colors)
             ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(ImGui.GetStyle().ItemSpacing.X + 2, 0));
@@ -122,6 +125,8 @@ public sealed partial class MainWindow
             CustomizeEditor.DrawFields(customizeDraft, plugin.CustomizeCatalog, customizeCategory, key => T(key),
                 icon => plugin.TryGetIconTexture(icon, out var wrap) ? wrap!.Handle : null,
                 ref extended, ref extendedBust, ref customizeColorIndex, ref customizeColorMode);
+            if (colors && customizeDraft.IsAuRa && customizeColorIndex == CustomizeColorOverride.Scales)
+                ScalePanelActor = current;
             if (ranges != (extended, extendedBust))
             {
                 plugin.Configuration.SetSizeRanges(owner, actor, extended, extendedBust);
@@ -132,7 +137,7 @@ public sealed partial class MainWindow
         if (customizeDraft.Revision != before)
             SubmitCustomizeEdit(current, customizeDraft.GetFieldChangeMasks(), customizeDraft.ColorChangeMask);
         ImGui.Separator();
-        if (!string.IsNullOrEmpty(customizeStatus)) ImGui.TextWrapped(customizeStatus);
+        if (!string.IsNullOrEmpty(status)) ImGui.TextWrapped(status);
         ImGui.PushID("customize-reset");
         var reset = DrawResetRow("##reset", resetRow);
         ImGui.PopID();

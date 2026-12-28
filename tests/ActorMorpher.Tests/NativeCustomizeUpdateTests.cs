@@ -147,6 +147,25 @@ public sealed unsafe class NativeCustomizeUpdateTests
     }
 
     [Fact]
+    public void ScaleColorsDoNotAddressOrInvalidateTheHumansSkinColorBuffer()
+    {
+        Human human = default;
+        var table = stackalloc nint[51];
+        table[50] = (nint)(delegate* unmanaged<CharacterBase*, CharacterBase.ModelType>)&HumanModelType;
+        *(nint**)&human = table;
+        var rgb = stackalloc float[28];
+        new Span<float>(rgb, 28).Fill(0.25f);
+        ConstantBuffer buffer = new() { ByteSize = 28 * sizeof(float), UnsafeSourcePointer = rgb };
+        human.CustomizeParameterCBuffer = &buffer;
+        Assert.True(NativeCustomizeColors.Apply((CharacterBase*)&human,
+            [new(8, 0.5f, 1, 0), new(CustomizeColorOverride.Scales, 1, 0, 0), new(CustomizeColorOverride.ScaleHighlight, 0, 0, 1)]));
+        Assert.Equal(0.25f, rgb[0]);
+        Assert.Equal(1f, rgb[1]);
+        Assert.Equal(0f, rgb[2]);
+        Assert.All(new ReadOnlySpan<float>(rgb + 3, 25).ToArray(), channel => Assert.Equal(0.25f, channel));
+    }
+
+    [Fact]
     public void NativeFailureReturnsFalseAfterOneCallWithoutRetryOrRgbWrite()
     {
         Human human = default;

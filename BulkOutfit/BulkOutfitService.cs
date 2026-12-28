@@ -290,7 +290,7 @@ public sealed class BulkOutfitService : IDisposable
             return false;
         store.TryGet(actor.LogicalKey, out var previous);
         var original = previous?.Original ?? current;
-        if (previous is null && actor.IsAppearanceManaged && !memory.TryCapture(actor, out original))
+        if (previous is null && actor.IsModelManaged && !memory.TryCapture(actor, out original))
             return false;
         desired = current with { Equipment = current.Equipment.SetItem((int)slot,
             current.Equipment[(int)slot].WithDye(channel, color, clearDye)) };
@@ -464,7 +464,7 @@ public sealed class BulkOutfitService : IDisposable
             var original = storeBeforeOperation?.Original ?? current;
             if (activeOperation.Type != BulkOperationType.Restore
                 && storeBeforeOperation is null
-                && actor.IsAppearanceManaged
+                && actor.IsModelManaged
                 && !memory.TryCapture(actor, out original))
             {
                 activeOperation.RecordSkip();

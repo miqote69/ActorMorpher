@@ -154,6 +154,8 @@ public sealed unsafe class ActorRegistry : IDisposable
         if (fresh is null || fresh.LogicalKey != expected.LogicalKey)
             return null;
         var raw = fresh.CurrentAppearance;
+        if (expected.OnlyScaleColorsManaged && raw is not null && expected.CurrentAppearance is { } scales)
+            return ActorAppearancePersistence.WithScaleColors(raw, scales);
         return raw is not null && expected.IsAppearanceManaged
             && expected.CurrentAppearance is { } managed && managed.Category == raw.Category
                 // ModelCharaId and IsHatHidden belong to restored game backing, not
@@ -183,7 +185,7 @@ public sealed unsafe class ActorRegistry : IDisposable
     internal bool RecordAppliedAppearance(
         LogicalActorKey actor,
         ActorRepresentationKey representation,
-        AppearanceData appearance)
+        AppearanceData appearance, bool scalesOnly = false)
     {
         lock (syncRoot)
         {
@@ -195,10 +197,21 @@ public sealed unsafe class ActorRegistry : IDisposable
 
                 var representations = entry.Representations.Select(snapshot =>
                 {
-                    if (snapshot.RepresentationKey != representation)
+                    if (snapshot.RepresentationKey == representation)
+                        found = true;
+                    else if (!scalesOnly || !snapshot.IsAppearanceManaged || snapshot.CurrentAppearance is null)
                         return snapshot;
-                    found = true;
-                    return ApplyManagedAppearance(snapshot, appearance);
+                    if (!scalesOnly) return ApplyManagedAppearance(snapshot, appearance);
+                    var updated = snapshot.RepresentationKey == representation ? appearance
+                        : ActorAppearancePersistence.WithScaleColors(snapshot.CurrentAppearance!, appearance);
+                    var hasModel = persistence?.GetModel(actor) is not null;
+                    var hasScales = updated.CustomizeColors.Any(static color => color.IsScale);
+                    return snapshot with
+                    {
+                        CurrentAppearance = updated,
+                        IsAppearanceManaged = hasScales || hasModel,
+                        OnlyScaleColorsManaged = hasScales && !hasModel,
+                    };
                 }).ToArray();
                 return found ? entry with { Representations = representations } : entry;
             }).ToArray();
@@ -222,7 +235,7 @@ public sealed unsafe class ActorRegistry : IDisposable
                     if (!snapshot.IsAppearanceManaged)
                         return snapshot;
                     found = true;
-                    return snapshot with { IsAppearanceManaged = false };
+                    return snapshot with { IsAppearanceManaged = false, OnlyScaleColorsManaged = false };
                 }).ToArray();
                 return found ? entry with { Representations = representations } : entry;
             }).ToArray();
@@ -275,13 +288,13 @@ public sealed unsafe class ActorRegistry : IDisposable
         {
             retainedAppearances = entries
                 .SelectMany(static entry => entry.Representations)
-                .Where(static representation => representation.IsAppearanceManaged
+                .Where(static representation => representation.IsModelManaged
                     && representation.CurrentAppearance is not null)
                 .ToDictionary(
                     static representation => (representation.LogicalKey, representation.RepresentationKey),
                     static representation => representation.CurrentAppearance!);
         }
-        snapshot = RetainOutfitDescriptors(RetainManagedAppearance(mapped, retainedAppearances, getRetainedAppearance));
+        snapshot = RetainOutfitDescriptors(RetainManagedAppearance(mapped, retainedAppearances, getRetainedAppearance, persistence));
         return true;
     }
 
@@ -361,7 +374,7 @@ public sealed unsafe class ActorRegistry : IDisposable
             mappings = gposeMappings;
             retainedAppearances = entries
                 .SelectMany(static entry => entry.Representations)
-                .Where(static snapshot => snapshot.IsAppearanceManaged && snapshot.CurrentAppearance is not null)
+                .Where(static snapshot => snapshot.IsModelManaged && snapshot.CurrentAppearance is not null)
                 .ToDictionary(static snapshot => (snapshot.LogicalKey, snapshot.RepresentationKey), static snapshot => snapshot.CurrentAppearance!);
         }
 
@@ -376,14 +389,14 @@ public sealed unsafe class ActorRegistry : IDisposable
         {
             if (!isGPosing || snapshot.IsLocalPlayer || snapshot.IsOwnMinion || snapshot.NpcFollower is not null
                 || !mappings.TryGetValue(snapshot.RepresentationKey, out var logicalKey))
-                return RetainOutfitDescriptors(RetainManagedAppearance(snapshot, retainedAppearances, getRetainedAppearance));
+                return RetainOutfitDescriptors(RetainManagedAppearance(snapshot, retainedAppearances, getRetainedAppearance, persistence));
 
             var mapped = snapshot with
             {
                 LogicalKey = logicalKey,
                 RepresentationKey = snapshot.RepresentationKey with { IsGPoseRepresentation = true },
             };
-            return RetainOutfitDescriptors(RetainManagedAppearance(mapped, retainedAppearances, getRetainedAppearance));
+            return RetainOutfitDescriptors(RetainManagedAppearance(mapped, retainedAppearances, getRetainedAppearance, persistence));
         });
 
         var next = OrderForDisplay(
@@ -619,25 +632,29 @@ public sealed unsafe class ActorRegistry : IDisposable
             BodyType = isHuman ? appearance.Customize[2] : null,
             CurrentAppearance = appearance,
             IsAppearanceManaged = true,
+            OnlyScaleColorsManaged = false,
         };
     }
 
     internal static ActorSnapshot RetainManagedAppearance(
         ActorSnapshot snapshot,
         IReadOnlyDictionary<(LogicalActorKey, ActorRepresentationKey), AppearanceData> retainedAppearances,
-        Func<ActorSnapshot, AppearanceData?> getTransitionAppearance)
+        Func<ActorSnapshot, AppearanceData?> getTransitionAppearance, ActorAppearancePersistence? persistence = null)
     {
         if (retainedAppearances.TryGetValue((snapshot.LogicalKey, snapshot.RepresentationKey), out var retained))
             return MergeManagedAppearance(snapshot, retained);
 
         var current = snapshot.CurrentAppearance;
-        var transitioned = getTransitionAppearance(snapshot);
+        var model = getTransitionAppearance(snapshot);
+        var transitioned = model ?? persistence?.GetScaleAppearance(snapshot);
         return transitioned is null
             || current is null
             || !IsCompleteCurrentAppearance(current)
             || current.Category != transitioned.Category
                 ? snapshot
-                : ApplyManagedAppearance(snapshot, transitioned);
+                : model is null
+                    ? snapshot with { CurrentAppearance = transitioned, IsAppearanceManaged = true, OnlyScaleColorsManaged = true }
+                    : ApplyManagedAppearance(snapshot, transitioned);
     }
 
     internal static ActorSnapshot MergeManagedAppearance(

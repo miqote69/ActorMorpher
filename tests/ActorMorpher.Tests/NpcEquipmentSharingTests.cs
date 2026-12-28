@@ -16,6 +16,73 @@ public sealed class NpcEquipmentSharingTests
         => kind == Group.Kind && Group.BaseIds.Contains(id) ? Group : null;
 
     [Fact]
+    public void ExplicitCopyIncludesScalesButSharingOnlyUpdatesOrdinaryColorsOnEachAuRa()
+    {
+        var store = new PinnedOutfitStore(new Configuration(), () => { }, () => 1, Resolve);
+        var source = Actor(100, 1);
+        var other = Actor(101, 2);
+        var skin = new CustomizeColorOverride(8, 1, 0, 0);
+        var accent = new CustomizeColorOverride(CustomizeColorOverride.ScaleHighlight, 0, 0, 1);
+        var original = Appearance(1, 10);
+        var auRa = original with { Customize = original.Customize.SetItem(0, 6) };
+        var selected = auRa with
+        {
+            CustomizeColors = [skin, new(CustomizeColorOverride.Scales, 0, 1, 0),
+                new(CustomizeColorOverride.ScaleHighlight, 0, 0, 0)],
+        };
+        Assert.True(CustomizeCopyData.TryCreate(selected, out var copy));
+        Assert.Equal<CustomizeColorOverride>(selected.CustomizeColors, copy.ApplyTo(original).CustomizeColors);
+        Assert.True(store.ShareNpcCustomize(source, copy));
+        Assert.True(store.TryGetSharedNpcCustomize(other, out var shared));
+        Assert.Equal(skin, Assert.Single(shared.CustomizeColors));
+        var rendered = auRa with { CustomizeColors = [accent] };
+        var desired = Plugin.ComposeSharedNpcAppearance(rendered, null, null, null, shared);
+        Assert.Equal<CustomizeColorOverride>([skin, accent], desired.CustomizeColors);
+        var retained = store.ApplyCurrentNpcSharingToRetainedPin(other, rendered);
+        Assert.Equal<CustomizeColorOverride>([skin, accent], retained!.CustomizeColors);
+        Assert.True(CustomizeCopyData.TryCreate(original, out var nonAuRa));
+        Assert.Empty(Plugin.ComposeSharedNpcAppearance(rendered, null, null, null, nonAuRa).CustomizeColors);
+    }
+
+    [Fact]
+    public void SharedEditsUpdateOnlySourceScalesAndKeepIndependentPinsAcrossRestartAndReset()
+    {
+        var config = new Configuration();
+        var store = new PinnedOutfitStore(config, () => { }, () => 1, Resolve);
+        var source = Actor(100, 1);
+        var other = Actor(101, 2);
+        var original = Appearance(1, 10);
+        var auRa = original with { Customize = original.Customize.SetItem(0, 6) };
+        var accent = new CustomizeColorOverride(CustomizeColorOverride.ScaleHighlight, 1, 0, 0);
+        var skin = new CustomizeColorOverride(8, 0, 0, 1);
+        var scales = new CustomizeColorOverride(CustomizeColorOverride.Scales, 0, 1, 0);
+        store.PinCurrent([source], _ => auRa);
+        store.PinCurrent([other], _ => auRa with { CustomizeColors = [accent] });
+        Assert.True(CustomizeCopyData.TryCreate(auRa with { CustomizeColors = [skin, scales] }, out var edit));
+        Assert.True(store.ShareNpcCustomize(source, edit));
+        var loaded = JsonConvert.DeserializeObject<Configuration>(JsonConvert.SerializeObject(config))!;
+        store = new(loaded, () => { }, () => 1, Resolve);
+        Assert.True(store.TryGetSharedNpcCustomize(other, out var shared));
+        Assert.Equal(skin, Assert.Single(shared.CustomizeColors));
+        Assert.True(store.TryGetAppearance(source, out var first));
+        Assert.True(store.TryGetAppearance(other, out var second));
+        Assert.Equal<CustomizeColorOverride>([skin, scales], first.CustomizeColors);
+        Assert.Equal<CustomizeColorOverride>([skin, accent], second.CustomizeColors);
+        var desired = Plugin.ComposeSharedNpcAppearance(auRa, second, null, null, shared);
+        Assert.Equal<CustomizeColorOverride>(second.CustomizeColors, desired.CustomizeColors);
+        Assert.True(CustomizeCopyData.TryCreate(auRa, out var reset));
+        Assert.True(store.ShareNpcCustomize(source, reset));
+        Assert.True(store.TryGetAppearance(source, out first));
+        Assert.True(store.TryGetAppearance(other, out second));
+        Assert.Empty(first.CustomizeColors);
+        Assert.Equal(accent, Assert.Single(second.CustomizeColors));
+        Assert.True(CustomizeCopyData.TryCreate(original, out var nonAuRa));
+        Assert.True(store.ShareNpcCustomize(source, nonAuRa));
+        Assert.True(store.TryGetAppearance(other, out second));
+        Assert.Empty(second.CustomizeColors);
+    }
+
+    [Fact]
     public void EquipmentEditSharesToOtherIdsWithoutCreatingPinsOrRepeatingAnUnpinnedAttempt()
     {
         var config = new Configuration();

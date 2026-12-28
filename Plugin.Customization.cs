@@ -7,6 +7,9 @@ public sealed partial class Plugin
     private readonly Dictionary<Guid, Guid> customizeOperations = new();
     private readonly CustomizeLiveApplyQueue pendingCustomizeEdits = new();
     internal event Action<Guid, bool>? CustomizeOperationCompleted;
+    internal Localization.TextKey? ScaleStatus(ActorRepresentationKey actor)
+        => auRaScales.Unavailable(actor) ? Localization.TextKey.CustomizeScalesUnavailable
+            : auRaScales.Loading(actor) ? Localization.TextKey.CustomizeApplying : null;
 
     // A draw object can still show a morph after reload. Even in GPose, read the field player's backing data.
     private static ReadOnlySpan<byte> FieldPlayerCustomize(ActorSnapshot actor)
@@ -105,10 +108,11 @@ public sealed partial class Plugin
         var colorsOnly = request.CanApplyColorsDirectly(appearance, desired);
         if (colorsOnly || CustomizeLiveRequest.CanApplyCustomizeDirectly(appearance, desired))
         {
-            var applied = colorsOnly
+            var scalesOnly = colorsOnly && request.ChangesOnlyScales;
+            var applied = scalesOnly || (colorsOnly
                 ? NativeCustomizeColors.TryApply(ObjectTable, current, desired.CustomizeColors)
-                : TryApplyLiveCustomize(current, appearance, desired);
-            if (!applied || !PublishAppliedAppearance(current, desired, true))
+                : TryApplyLiveCustomize(current, appearance, desired));
+            if (!applied || !PublishAppliedAppearance(current, desired, true, scalesOnly: scalesOnly))
                 return false;
             CustomizeOperationCompleted?.Invoke(request.RequestId, true);
             return true;
@@ -135,18 +139,27 @@ public sealed partial class Plugin
     }
 
     private bool PublishAppliedAppearance(ActorSnapshot current, AppearanceData appearance, bool customizeEdit,
-        byte? modelSearchWeaponJob = null)
+        byte? modelSearchWeaponJob = null, bool scalesOnly = false)
     {
         var published = current.LocalWeaponJob.HasValue || appearance.CapturedWeaponJob.HasValue
             ? appearance.ForPublication(current.ClassJob) : appearance.WithoutWeaponRequest();
-        if (!actorRegistry.RecordAppliedAppearance(current.LogicalKey, current.RepresentationKey, published))
+        if (!actorRegistry.RecordAppliedAppearance(current.LogicalKey, current.RepresentationKey, published, scalesOnly))
             return false;
-        appearancePersistence.RecordModel(current, appearance, modelSearchWeaponJob);
-        drawObjectInjector.EnablePersistentAppearance(current);
-        if (customizeEdit && !ShareNpcCustomize(current, appearance)
+        if (scalesOnly)
+            appearancePersistence.RecordScaleColors(current, published);
+        else
+        {
+            appearancePersistence.RecordModel(current, appearance, modelSearchWeaponJob);
+            drawObjectInjector.EnablePersistentAppearance(current);
+        }
+        if (customizeEdit && (scalesOnly || !ShareNpcCustomize(current, appearance))
             && actorRegistry.TryGet(current.LogicalKey, out var entry))
+        {
+            if (scalesOnly && pinnedOutfitStore.TryGetAppearance(entry, out var pinned))
+                appearance = ActorAppearancePersistence.WithScaleColors(pinned, appearance);
             pinnedOutfitStore.UpdateCustomize(entry, appearance.Customize, appearance.CustomizeColors,
                 appearance.ExtendedHeight, appearance.ExtendedBust);
+        }
         return true;
     }
 }
@@ -158,6 +171,9 @@ internal sealed record CustomizeLiveRequest(Guid RequestId, LogicalActorKey Acto
 {
     internal bool ChangesHeight => CustomizeMasks.IsDefault || CustomizeMasks[3] != 0;
     internal bool ChangesBust => CustomizeMasks.IsDefault || CustomizeMasks[23] != 0;
+    private const uint ScaleMask = (1u << CustomizeColorOverride.Scales) | (1u << CustomizeColorOverride.ScaleHighlight);
+    internal bool ChangesOnlyScales => ColorMask != 0 && (ColorMask & ~ScaleMask) == 0
+        && !CustomizeMasks.IsDefault && !CustomizeMasks.AsSpan().ContainsAnyExcept((byte)0);
 
     internal AppearanceData CreateAppearance(AppearanceData current)
     {
@@ -169,8 +185,10 @@ internal sealed record CustomizeLiveRequest(Guid RequestId, LogicalActorKey Acto
                 merged[index] = (byte)((merged[index] & ~CustomizeMasks[index]) | (Customize[index] & CustomizeMasks[index]));
             customize = merged.ToImmutable();
         }
+        // Editing the shared scale colors supersedes the separate tail in older Dev pins.
+        var replaced = (ColorMask & ScaleMask) != 0 ? ColorMask | (1u << CustomizeColorOverride.LegacyTailScales) : ColorMask;
         var colors = ColorMask == uint.MaxValue ? Colors
-            : current.CustomizeColors.Where(color => (ColorMask & (1u << color.Index)) == 0)
+            : current.CustomizeColors.Where(color => (replaced & (1u << color.Index)) == 0)
                 .Concat(Colors.Where(color => (ColorMask & (1u << color.Index)) != 0))
                 .OrderBy(color => color.Index).ToImmutableArray();
         return current with { Customize = customize, CustomizeColors = colors, IsPlayerCustomizeReset = IsPlayerCustomizeReset,
@@ -184,7 +202,8 @@ internal sealed record CustomizeLiveRequest(Guid RequestId, LogicalActorKey Acto
         return !desired.IsPlayerCustomizeReset && desired.ExtendedHeight == current.ExtendedHeight
             && desired.ExtendedBust == current.ExtendedBust
             && desired.Customize.AsSpan().SequenceEqual(current.Customize.AsSpan())
-            && current.CustomizeColors.All(previous => desired.CustomizeColors.Any(next => next.Index == previous.Index));
+            && current.CustomizeColors.All(previous => previous.IsScale
+                || desired.CustomizeColors.Any(next => next.Index == previous.Index));
     }
 
     internal static bool CanApplyCustomizeDirectly(AppearanceData current, AppearanceData desired)

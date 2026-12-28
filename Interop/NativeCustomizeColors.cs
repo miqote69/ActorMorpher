@@ -33,10 +33,12 @@ internal static unsafe class NativeCustomizeColors
         if (model is null || model->GetModelType() != CharacterBase.ModelType.Human) return false;
         var human = (Human*)model;
         // Resolve every requested channel before touching the current buffer.
+        // The two Au Ra overrides belong to the material renderer, never to a Human buffer.
         foreach (var color in colors)
-            if (GetColor(human, color.Index) is null) return false;
+            if (!color.IsScale && GetColor(human, color.Index) is null) return false;
         foreach (var color in colors)
         {
+            if (color.IsScale) continue;
             var rgb = GetColor(human, color.Index);
             rgb[0] = Square(color.R);
             rgb[1] = Square(color.G);

@@ -54,7 +54,7 @@ public sealed partial class PinnedOutfitStore
                     : EquipmentCopyData.FromOutfit(outfit) : null;
         var customize = pin.Appearance is { } full && CustomizeCopyData.TryCreate(full, out var copied)
             ? copied : pin.SharedCustomize;
-        return (equipment, customize);
+        return (equipment, customize?.ForNpcSharing());
     }
 
     private static EquipmentCopyData? PreserveStoredWeapons(EquipmentCopyData? equipment,
@@ -134,7 +134,7 @@ public sealed partial class PinnedOutfitStore
             || !groups.TryGetValue(group.Identity, out var shared))
             return null;
         if (shared.Equipment is { } equipment) appearance = equipment.ApplyTo(appearance);
-        if (shared.Customize is { } customize) appearance = customize.ApplyTo(appearance);
+        if (shared.Customize is { } customize) appearance = customize.ApplySharedTo(appearance);
         return appearance;
     }
 
@@ -184,14 +184,14 @@ public sealed partial class PinnedOutfitStore
         if (!sharedEquipment.TryGetValue(owner, out var groups)) sharedEquipment[owner] = groups = [];
         var previous = groups.GetValueOrDefault(group.Identity) ?? ReadRetainedGroupComponents(pins, group);
         var shared = new SharedEquipment(group, PreserveStoredWeapons(equipment, previous?.Equipment),
-            customize ?? previous?.Customize);
+            customize?.ForNpcSharing() ?? previous?.Customize);
         // The edit has applied its own component on the source. A retained other
         // component still needs the normal comparison on that source as well.
         if ((equipment is not null || previous?.Equipment is null)
             && (customize is not null || previous?.Customize is null))
             shared.Attempted.Add((actor.Key, actor.Current.RepresentationKey));
         groups[group.Identity] = shared;
-        var saved = UpdateSharedPins(pins, shared);
+        var saved = UpdateSharedPins(pins, shared, actor, customize);
         if (saved) save();
         return true;
     }
@@ -231,7 +231,8 @@ public sealed partial class PinnedOutfitStore
         return changed;
     }
 
-    private static bool UpdateSharedPins(List<PinnedOutfitConfiguration>? pins, SharedEquipment shared)
+    private static bool UpdateSharedPins(List<PinnedOutfitConfiguration>? pins, SharedEquipment shared,
+        ActorEntry? source = null, CustomizeCopyData? selected = null)
     {
         var changed = false;
         foreach (var pin in pins ?? [])
@@ -254,7 +255,8 @@ public sealed partial class PinnedOutfitStore
             if (shared.Customize is { } customize)
             {
                 if (pin.Appearance is { } appearance)
-                    pin.Appearance = customize.ApplyTo(appearance);
+                    pin.Appearance = selected is not null && source is not null && pin.Matches(source)
+                        ? selected.ApplyTo(appearance) : customize.ApplySharedTo(appearance);
                 pin.SharedCustomize = pin.Appearance is null ? customize : null;
                 pin.ShareNpcCustomize = true;
             }

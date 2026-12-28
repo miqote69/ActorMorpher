@@ -1469,6 +1469,49 @@ public sealed class ApplyServicesTests
         Assert.Equal(appearanceManaged ? 1 : 0, memory.CaptureCount);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ScaleColorsAloneKeepTheRenderedOriginalForFirstDyeAndBulkApply(bool dye)
+    {
+        var human = HumanAppearance(1, 1, 1);
+        var visible = human with { Customize = human.Customize.SetItem(0, 6),
+            Mainhand = 1, Offhand = 0, VisorToggled = false, HatVisible = true };
+        var field = Snapshot(1) with { Race = 6, CurrentAppearance = visible };
+        var colored = visible with { CustomizeColors = [new(CustomizeColorOverride.Scales, 1, 0, 0)] };
+        var persistence = new ActorAppearancePersistence();
+        persistence.RecordScaleColors(field, colored);
+        var actor = ActorRegistry.RetainManagedAppearance(field,
+            new Dictionary<(LogicalActorKey, ActorRepresentationKey), AppearanceData>(),
+            persistence.GetRetainedAppearance, persistence);
+        Assert.True(actor.IsAppearanceManaged);
+        Assert.False(actor.IsModelManaged);
+        Assert.True(ActorRegistry.ApplyManagedAppearance(actor, colored).IsModelManaged);
+
+        var rendered = Outfit(20);
+        var memory = new FakeOutfitMemory(new() { [actor.LogicalKey] = Outfit(10) });
+        memory.SetRendered(actor.LogicalKey, rendered);
+        var store = new OutfitOverrideStore();
+        using var service = new BulkOutfitService(new FakeResolver(actor), memory,
+            new FakeContext(), store, NullDiagnosticLog.Instance);
+        if (dye)
+            Assert.True(service.TryApplyDye(actor, OutfitSlot.Body, 0, new(1, 0, 0), false, out _, out _));
+        else
+        {
+            service.SetSourceOutfit(Outfit(30));
+            Assert.True(service.StartApply([actor.LogicalKey], out _));
+            service.ProcessNextFrame();
+            service.ProcessNextFrame();
+            service.ProcessNextFrame();
+        }
+        Assert.Same(rendered, store.States[actor.LogicalKey].Original);
+        Assert.Equal(0, memory.CaptureCount);
+        Assert.True(service.StartRestore(actor.LogicalKey, out _));
+        service.ProcessNextFrame();
+        service.ProcessNextFrame();
+        Assert.Same(rendered, memory.Rendered[actor.LogicalKey]);
+    }
+
     [Fact]
     public void MissingFirstManagedOriginalDoesNotWriteNpcOutfitAsOriginal()
     {

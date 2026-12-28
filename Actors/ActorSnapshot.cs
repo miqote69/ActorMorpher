@@ -30,6 +30,8 @@ public sealed record ActorSnapshot(
     internal long? GPoseMinionLinkVersion { get; init; }
     internal long EquipmentLoadRevision { get; init; }
     internal bool MinionSwitchPending { get; init; }
+    internal bool OnlyScaleColorsManaged { get; init; }
+    internal bool IsModelManaged => IsAppearanceManaged && !OnlyScaleColorsManaged;
 
     private bool HasLocalWeaponSource { get; init; }
     internal byte? LocalWeaponJob => ObjectKind == ObjectKind.Pc && (IsLocalPlayer || HasLocalWeaponSource) ? ClassJob : null;

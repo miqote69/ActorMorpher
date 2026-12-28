@@ -2,6 +2,7 @@ using ActorMorpher.Appearance;
 using ActorMorpher.Localization;
 using Dalamud.Bindings.ImGui;
 using System.Numerics;
+using static ActorMorpher.Appearance.CustomizeColorOverride;
 
 namespace ActorMorpher.Customization;
 
@@ -15,12 +16,15 @@ internal static partial class CustomizeEditor
         (10, TextKey.CustomizeChipHair, TextKey.CustomHairColor),
         (13, TextKey.CustomizeChipFeatures, TextKey.CustomFeatureColor),
         (25, TextKey.CustomizeChipPaint, TextKey.CustomFacePaintColor),
+        (Scales, TextKey.CustomizeChipScales, TextKey.CustomizeScaleColor),
     ];
 
     private static void DrawColors(CustomizeEditState draft, CustomizeCatalog catalog, Func<TextKey, string> text,
         Func<uint, ImTextureID?> texture, ref int colorIndex, ref int colorMode)
     {
         var customize = draft.ToCustomize().AsSpan();
+        var partCount = draft.IsAuRa ? ColorParts.Length : ColorParts.Length - 1;
+        if (!draft.IsAuRa && colorIndex == Scales) colorIndex = ColorParts[0].Index;
         var fur = catalog.GetOptions(customize, 20);
         Section(text(TextKey.CustomizePaletteSection));
         var width = ImGui.GetContentRegionAvail().X;
@@ -30,23 +34,23 @@ internal static partial class CustomizeEditor
         string Label(int i) => text(ColorParts[i].Index == 20 && fur.Count != 0
             ? TextKey.CustomizeChipFur : ColorParts[i].Label);
         var widest = 0f;
-        for (var i = 0; i < ColorParts.Length; i++)
+        for (var i = 0; i < partCount; i++)
             widest = Math.Max(widest, ImGui.CalcTextSize(Label(i)).X);
         var minimum = widest + em + 3 + 6 + 8; // label, swatch, gap and padding
-        var columns = width >= 6 * minimum + 5 * gap ? 6 : 3;
+        var columns = width >= partCount * minimum + (partCount - 1) * gap ? partCount : (partCount + 1) / 2;
         var chipWidth = Math.Max(1, (width - gap * (columns - 1)) / columns);
         var stacked = chipWidth < minimum;
         var chipHeight = MathF.Max(32, em + 12);
         if (stacked)
         {
             var wrap = Math.Max(1, chipWidth - 6);
-            for (var i = 0; i < ColorParts.Length; i++)
+            for (var i = 0; i < partCount; i++)
                 chipHeight = Math.Max(chipHeight, em + 15 +
                     ImGui.CalcTextSize(ChipCaption(Label(i), wrap), false, wrap).Y);
         }
         var title = TextKey.CustomSkin;
-        Span<(Vector2 Start, Vector2 End)> swatches = stackalloc (Vector2, Vector2)[ColorParts.Length];
-        for (var i = 0; i < ColorParts.Length; i++)
+        Span<(Vector2 Start, Vector2 End)> swatches = stackalloc (Vector2, Vector2)[partCount];
+        for (var i = 0; i < partCount; i++)
         {
             var column = i % columns;
             if (column != 0) ImGui.SameLine(left + column * (chipWidth + gap));
@@ -55,14 +59,16 @@ internal static partial class CustomizeEditor
                 stacked, out swatches[i]))
                 colorIndex = index;
         }
-        foreach (var part in ColorParts)
+        foreach (var part in ColorParts.AsSpan(0, partCount))
             if (part.Index == colorIndex) title = part.Title;
 
         Vector3? firstSwatch = null;
         ImGui.Spacing();
         if (colorIndex == 20)
             Flag(draft, 19, 0x80, TextKey.CustomLipstick, text);
-        if (colorIndex == 20 && fur.Count != 0)
+        if (colorIndex == Scales)
+            DrawScaleColors(draft, text, width);
+        else if (colorIndex == 20 && fur.Count != 0)
         {
             ClearHexInput();
             Choices(draft, catalog, 20, title, text, texture);
@@ -103,9 +109,14 @@ internal static partial class CustomizeEditor
             }
         }
         // Paint after the controls so clicks and drags use the same color as this frame's HEX swatch.
-        for (var i = 0; i < ColorParts.Length; i++)
+        for (var i = 0; i < partCount; i++)
         {
             var index = ColorParts[i].Index;
+            if (index == Scales)
+            {
+                DrawChipSwatch(swatches[i], draft.GetColor(Scales) is { } scales ? new Vector4(scales, 1) : null, null);
+                continue;
+            }
             var sampleIndex = index == 15 && !draft.OddEyes ? 9 : index;
             var pattern = index == 20 && fur.Count != 0;
             var value = draft.GetValue(index);
@@ -120,6 +131,28 @@ internal static partial class CustomizeEditor
         Features(draft, catalog, text, texture);
         Choices(draft, catalog, 24, TextKey.CustomFacePaint, text, texture, 0x7F);
         Flag(draft, 24, 0x80, TextKey.CustomReversed, text);
+    }
+
+    private static void DrawScaleColors(CustomizeEditState draft, Func<TextKey, string> text, float width)
+    {
+        var highlight = draft.HasColorOverride(ScaleHighlight);
+        if (DrawToggle(ScaleHighlight, ref highlight, text(TextKey.CustomizeScaleHighlights)))
+            draft.SetScaleHighlight(highlight);
+        if (ImGui.Button(text(TextKey.CustomizeResetScales)))
+        {
+            draft.ResetScaleColors();
+            ClearHexInput();
+        }
+        ImGui.TextWrapped(text(TextKey.CustomizeOriginalScales));
+        DrawScalePanel(Scales, TextKey.CustomizeScaleColor);
+        if (draft.HasColorOverride(ScaleHighlight)) DrawScalePanel(ScaleHighlight, TextKey.CustomizeScaleHighlightColor);
+
+        void DrawScalePanel(int index, TextKey label)
+        {
+            ImGui.Spacing();
+            ImGui.TextWrapped($"{text(label)} · {text(TextKey.FreeColor)}");
+            DrawFreeColor(draft, index, draft.GetColor(index), text, width);
+        }
     }
 
     private static Vector3? DrawColorPanel(CustomizeEditState draft, CustomizeCatalog catalog, ReadOnlySpan<byte> customize,
@@ -304,11 +337,11 @@ internal static partial class CustomizeEditor
         public Vector3 Rgb;
         public Vector3 Hsv;
 
-        public void Sync(Vector3 rgb)
+        public void Sync(Vector3? selected)
         {
-            Rgb = rgb;
+            var rgb = Rgb = selected ?? Vector3.UnitX;
             ImGui.ColorConvertRGBtoHSV(rgb.X, rgb.Y, rgb.Z, ref Hsv.X, ref Hsv.Y, ref Hsv.Z);
-            Hex = FormatHex(rgb);
+            Hex = selected.HasValue ? FormatHex(rgb) : "";
             Invalid = false;
         }
     }
@@ -316,11 +349,17 @@ internal static partial class CustomizeEditor
     private static readonly ColorInput?[] colorInputs = new ColorInput?[2];
     internal static void ClearHexInput() => Array.Clear(colorInputs);
 
-    private static void DrawHexSwatch(Vector3 rgb)
+    private static void DrawHexSwatch(Vector3? rgb)
     {
         ImGui.Spacing();
-        ImGui.ColorButton("##current-color", new Vector4(rgb, 1),
-            ImGuiColorEditFlags.NoTooltip | ImGuiColorEditFlags.NoDragDrop, new Vector2(ImGui.GetFrameHeight()));
+        if (rgb is { } color)
+            ImGui.ColorButton("##current-color", new Vector4(color, 1),
+                ImGuiColorEditFlags.NoTooltip | ImGuiColorEditFlags.NoDragDrop, new Vector2(ImGui.GetFrameHeight()));
+        else
+        {
+            ImGui.Dummy(new Vector2(ImGui.GetFrameHeight()));
+            DrawChipSwatch((ImGui.GetItemRectMin(), ImGui.GetItemRectMax()), null, null);
+        }
         ImGui.SameLine();
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted("HEX");
@@ -328,13 +367,15 @@ internal static partial class CustomizeEditor
         ImGui.SetNextItemWidth(Math.Max(110, ImGui.CalcTextSize("#FFFFFF").X + 24));
     }
 
-    private static bool DrawHexButtons(Vector3 rgb, Func<TextKey, string> text, float width, bool allowPaste)
+    private static bool DrawHexButtons(Vector3? rgb, Func<TextKey, string> text, float width, bool allowPaste)
     {
         var buttons = (allowPaste ? 2 : 1) * (ImGui.GetFrameHeight() + ImGui.GetStyle().ItemSpacing.X);
         if (ImGui.GetItemRectMax().X + buttons <= ImGui.GetCursorScreenPos().X + width)
             ImGui.SameLine();
-        if (HexButton(text(TextKey.CustomizeHexCopy), paste: false))
-            ImGui.SetClipboardText(FormatHex(rgb));
+        ImGui.BeginDisabled(!rgb.HasValue);
+        if (HexButton(text(TextKey.CustomizeHexCopy), paste: false) && rgb is { } color)
+            ImGui.SetClipboardText(FormatHex(color));
+        ImGui.EndDisabled();
         if (!allowPaste) return false;
         ImGui.SameLine();
         return HexButton(text(TextKey.CustomizePaste), paste: true);
@@ -375,36 +416,37 @@ internal static partial class CustomizeEditor
         return clicked;
     }
 
-    private static Vector3 DrawFreeColor(CustomizeEditState draft, int index, Vector3 rgb, Func<TextKey,string> text, float width)
+    private static Vector3? DrawFreeColor(CustomizeEditState draft, int index, Vector3? selected, Func<TextKey,string> text, float width)
     {
         var frame = ImGui.GetFrameCount();
-        ref var colorInput = ref colorInputs[index is 9 or 11 ? 1 : 0];
+        ref var colorInput = ref colorInputs[index is 9 or 11 or ScaleHighlight ? 1 : 0];
         if (colorInput is not { } input || input.Owner != draft || input.Index != index || input.Frame != frame - 1)
         {
             colorInput = input = new ColorInput(draft, index) { TextId = frame };
-            input.Sync(rgb);
+            input.Sync(selected);
         }
         input.Frame = frame;
-        if (input.Rgb != rgb && !input.Invalid) input.Sync(rgb);
+        if (selected.HasValue && input.Rgb != selected && !input.Invalid) input.Sync(selected);
         ImGui.PushID(index);
-        if (DrawSvHue(ref input.Hsv, width))
+        if (DrawSvHue(ref input.Hsv, width, selected.HasValue))
         {
             var hsv = input.Hsv;
+            var rgb = Vector3.Zero;
             ImGui.ColorConvertHSVtoRGB(hsv.X, hsv.Y, hsv.Z, ref rgb.X, ref rgb.Y, ref rgb.Z);
             draft.ChooseFreeColor(index, rgb);
-            input.Rgb = rgb;
+            selected = input.Rgb = rgb;
             input.Hex = FormatHex(rgb);
             input.Invalid = false;
         }
 
-        DrawHexSwatch(rgb);
+        DrawHexSwatch(selected);
         var changed = ImGui.InputTextWithHint($"##hex-{input.TextId}", "#RRGGBB", ref input.Hex, 128,
             ImGuiInputTextFlags.AutoSelectAll);
         var io = ImGui.GetIO();
         var paste = ImGui.IsItemActive() && ((io.KeyCtrl && ImGui.IsKeyPressed(ImGuiKey.V, false)) ||
             (io.KeyShift && ImGui.IsKeyPressed(ImGuiKey.Insert, false)));
         var canceled = ImGui.IsKeyPressed(ImGuiKey.Escape, false);
-        paste |= DrawHexButtons(rgb, text, width, allowPaste: true);
+        paste |= DrawHexButtons(selected, text, width, allowPaste: true);
         if (paste)
         {
             // Native text input can discard newlines or truncate pasted data. Validate the original
@@ -417,13 +459,13 @@ internal static partial class CustomizeEditor
             }
             else
             {
-                input.Hex = FormatHex(rgb);
+                input.Hex = selected is { } color ? FormatHex(color) : "";
                 input.Invalid = true;
             }
         }
         else if (changed)
         {
-            if (canceled) input.Sync(rgb);
+            if (canceled) input.Sync(selected);
             else if (TryParseHex(input.Hex, out var entered))
             {
                 var typed = input.Hex;
@@ -440,10 +482,10 @@ internal static partial class CustomizeEditor
             ImGui.PopTextWrapPos();
         }
         ImGui.PopID();
-        return rgb;
+        return selected;
     }
 
-    private static bool DrawSvHue(ref Vector3 hsv, float width)
+    private static bool DrawSvHue(ref Vector3 hsv, float width, bool hasColor)
     {
         static uint Hue(float hue)
         {
@@ -459,6 +501,7 @@ internal static partial class CustomizeEditor
         var old = hsv;
         var mouse = ImGui.GetMousePos();
         ImGui.InvisibleButton("##sv", size);
+        var picked = ImGui.IsItemActive();
         if (ImGui.IsItemActive())
         {
             hsv.Y = Math.Clamp((mouse.X - sv.X) / size.X, 0, 1);
@@ -468,6 +511,7 @@ internal static partial class CustomizeEditor
         var bar = ImGui.GetCursorScreenPos();
         var height = ImGui.GetTextLineHeight();
         ImGui.InvisibleButton("##hue", new Vector2(width, height));
+        picked |= ImGui.IsItemActive();
         if (ImGui.IsItemActive()) hsv.X = Math.Clamp((mouse.X - bar.X) / width, 0, 1);
 
         var white = ImGui.GetColorU32(Vector4.One);
@@ -482,8 +526,11 @@ internal static partial class CustomizeEditor
         clip.Min.X = Math.Max(sv.X - 10, Math.Max(window.InnerRect.Min.X, window.OuterRectClipped.Min.X));
         clip.Max.X = Math.Min(sv.X + width + 10, Math.Min(window.InnerRect.Max.X, window.OuterRectClipped.Max.X));
         draw.PushClipRect(clip.Min, clip.Max, false);
-        draw.AddCircle(dot, 7, black, 24, 3);
-        draw.AddCircle(dot, 7, white, 24, 1.5f);
+        if (hasColor || picked)
+        {
+            draw.AddCircle(dot, 7, black, 24, 3);
+            draw.AddCircle(dot, 7, white, 24, 1.5f);
+        }
         draw.PopClipRect();
         for (var i = 0; i < 6; i++)
         {
@@ -493,8 +540,11 @@ internal static partial class CustomizeEditor
                 bar + new Vector2(width * (i + 1) / 6, height), a, b, b, a);
         }
         var cursor = bar + new Vector2(width * hsv.X, 0);
-        draw.AddRect(cursor - new Vector2(3, 2), cursor + new Vector2(3, height + 2), black, 2, ImDrawFlags.None, 4);
-        draw.AddRect(cursor - new Vector2(3, 2), cursor + new Vector2(3, height + 2), white, 2, ImDrawFlags.None, 2);
-        return hsv != old;
+        if (hasColor || picked)
+        {
+            draw.AddRect(cursor - new Vector2(3, 2), cursor + new Vector2(3, height + 2), black, 2, ImDrawFlags.None, 4);
+            draw.AddRect(cursor - new Vector2(3, 2), cursor + new Vector2(3, height + 2), white, 2, ImDrawFlags.None, 2);
+        }
+        return hsv != old || (!hasColor && picked);
     }
 }

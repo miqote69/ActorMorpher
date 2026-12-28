@@ -63,6 +63,7 @@ public sealed partial class Plugin : IDalamudPlugin
     private readonly IAppearanceMemory appearanceMemory;
     private readonly NativeOutfitMemory outfitMemory;
     private readonly NativeEquipmentColors equipmentColors;
+    private readonly NativeAuRaScales auRaScales;
     private readonly BulkOutfitService bulkOutfitService;
     private readonly PinnedOutfitStore pinnedOutfitStore;
     private readonly IHumanModelClassifier humanModelClassifier;
@@ -245,6 +246,7 @@ public sealed partial class Plugin : IDalamudPlugin
         outfitMemory.SetColorOutfit = appearancePersistence.SetColorOutfit;
         equipmentColors = new NativeEquipmentColors(GameInteropProvider, ObjectTable,
             drawObjectInjector.ResolveActor, appearancePersistence, diagnosticRouter, DataManager);
+        auRaScales = new(GameInteropProvider, SigScanner, ObjectTable, DataManager, Log, PluginInterface);
         actorRegistry.GetColorOutfit = outfitMemory.GetColorOutfit;
         actorRegistry.GetRetainedOutfit = appearancePersistence.GetRetainedOutfit;
         actorRegistry.GetWeaponDyes = (actor, offhand, rendered) =>
@@ -305,6 +307,7 @@ public sealed partial class Plugin : IDalamudPlugin
         appearanceApplyService.Dispose();
         gposeCoordinator.Dispose();
         redrawCoordinator.Dispose();
+        auRaScales.Dispose();
         equipmentColors.Dispose();
         drawObjectInjector.Dispose();
         actorRegistry.Dispose();
@@ -314,6 +317,7 @@ public sealed partial class Plugin : IDalamudPlugin
     private void DrawUi()
     {
         ReleaseSubmittedPreview();
+        mainWindow.ScalePanelActor = null;
         windowSystem.Draw();
         // Draw outside the main WindowSystem window's temporary focus styling.
         mainWindow.DrawEquipmentPicker();
@@ -1835,6 +1839,8 @@ public sealed partial class Plugin : IDalamudPlugin
             SaveConfiguration("CharacterPinMigration");
         ObservePinState("Framework");
         ProcessPendingCustomizeEdits();
+        auRaScales.Update(ClientState.IsLoggedIn ? actorRegistry.Entries : [], ClientState.TerritoryType,
+            ClientState.IsLoggedIn && mainWindow.IsOpen ? mainWindow.ScalePanelActor : null);
         drawObjectInjector.BustScale.FinishLoading(ObjectTable, ClientState.TerritoryType);
         ProcessWeaponSelections();
         UpdateGlamourPlateCache();
@@ -1929,7 +1935,7 @@ public sealed partial class Plugin : IDalamudPlugin
                 if (shareCustomize && CanApplySharedCustomizeDirectly(rendered, pinnedAppearance))
                 {
                     pinnedOutfitStore.MarkSharedNpcEquipmentAttempted(actor);
-                    if (!TryApplySharedCustomizeDirectly(representation, rendered, sharedCustomize, out var applied))
+                    if (!TryApplySharedCustomizeDirectly(representation, rendered, pinnedAppearance, out var applied))
                     {
                         failedPinnedAppearanceStates[actor.Key] = new(rendered, poseLink);
                         continue;

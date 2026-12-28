@@ -72,17 +72,18 @@ public sealed partial class Plugin
         if (individual is null && individualOutfit is not null)
             desired = EquipmentCopyData.FromOutfit(individualOutfit).ApplyTo(desired);
         if (equipment is not null) desired = equipment.ApplyTo(desired);
-        if (customize is not null) desired = customize.ApplyTo(desired);
+        if (customize is not null) desired = customize.ApplySharedTo(desired);
         return desired.WithCurrentEarVisibility(rendered);
     }
 
     private bool TryApplySharedCustomizeDirectly(ActorSnapshot actor, AppearanceData current,
-        CustomizeCopyData customize, out AppearanceData applied)
+        AppearanceData desired, out AppearanceData applied)
     {
-        applied = customize.ApplyTo(current);
+        // Use the target's composed colors, but leave equipment to the normal slot operation.
         var request = new CustomizeLiveRequest(Guid.Empty, actor.LogicalKey, actor.RepresentationKey,
-            customize.Customize, customize.CustomizeColors, ExtendedHeight: customize.ExtendedHeight,
-            ExtendedBust: customize.ExtendedBust);
+            desired.Customize, desired.CustomizeColors, ExtendedHeight: desired.ExtendedHeight,
+            ExtendedBust: desired.ExtendedBust);
+        applied = request.CreateAppearance(current);
         var written = request.CanApplyColorsDirectly(current, applied)
             ? NativeCustomizeColors.TryApply(ObjectTable, actor, applied.CustomizeColors)
             : TryApplyLiveCustomize(actor, current, applied);

@@ -393,4 +393,11 @@ public enum TextKey
     CustomizeInvalidHex,
     CustomizeFeaturesSection,
     EquipmentResetHint,
+    CustomizeChipScales,
+    CustomizeScaleColor,
+    CustomizeScaleHighlights,
+    CustomizeScaleHighlightColor,
+    CustomizeResetScales,
+    CustomizeOriginalScales,
+    CustomizeScalesUnavailable,
 }

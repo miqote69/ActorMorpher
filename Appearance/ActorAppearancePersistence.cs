@@ -197,6 +197,41 @@ public sealed class ActorAppearancePersistence
 
     public AppearanceData? GetModel(LogicalActorKey actor) => GetState(getOwner()).Models.GetValueOrDefault(actor)?.Appearance;
 
+    internal static AppearanceData WithScaleColors(AppearanceData target, AppearanceData selected)
+    {
+        var colors = target.CustomizeColors.RemoveAll(static color => color.IsScale);
+        if (target is { Category: ModelCategory.Human, Customize: [6, ..] })
+            colors = colors.AddRange(selected.CustomizeColors.Where(static color => color.IsScale));
+        return target with { CustomizeColors = colors };
+    }
+
+    // Scale colors affect the drawn material only. Never turn an observed outfit into a Create request.
+    internal void RecordScaleColors(ActorSnapshot actor, AppearanceData selected)
+    {
+        var owner = getOwner();
+        var state = GetState(owner);
+        var key = actor.LogicalKey;
+        if (state.Models.TryGetValue(key, out var model))
+            state.Models[key] = model with { Appearance = WithScaleColors(model.Appearance, selected) };
+        else if (!selected.CustomizeColors.Any(static color => color.IsScale)
+            && !state.Weapons.ContainsKey(key) && !HasChangedOutfit(owner, key))
+        {
+            state.ModifiedActors.Remove(key);
+            return;
+        }
+        RememberModifiedActor(state, actor with { CurrentAppearance = selected });
+    }
+
+    internal AppearanceData? GetScaleAppearance(ActorSnapshot actor)
+    {
+        if (actor.CurrentAppearance is not { Category: ModelCategory.Human, Customize: [6, ..] } current
+            || !GetState(getOwner()).ModifiedActors.TryGetValue(actor.LogicalKey, out var modified)
+            || modified.Entry.Current.CurrentAppearance is not { } saved
+            || !saved.CustomizeColors.Any(static color => color.IsScale))
+            return null;
+        return WithScaleColors(current, saved);
+    }
+
     internal CustomizeCopyData? GetOriginalCustomize(ActorSnapshot actor, ReadOnlySpan<byte> fieldCustomize)
     {
         var originals = GetState(getOwner()).OriginalCustomize;
@@ -430,8 +465,9 @@ public sealed class ActorAppearancePersistence
     }
 
     private bool HasRetainedEdit(ulong owner, CharacterState state, ActorEntry actor)
-        => state.Models.ContainsKey(actor.Key) || (actor.Current.CurrentAppearance is not null
-            && (state.Weapons.ContainsKey(actor.Key) || HasChangedOutfit(owner, actor.Key)));
+        => state.Models.ContainsKey(actor.Key) || (actor.Current.CurrentAppearance is { } appearance
+            && (state.Weapons.ContainsKey(actor.Key) || HasChangedOutfit(owner, actor.Key)
+                || appearance.CustomizeColors.Any(static color => color.IsScale)));
 
     private bool HasChangedOutfit(ulong owner, LogicalActorKey actor)
         => Outfits.TryGet(owner, actor, out var outfit)
@@ -526,7 +562,8 @@ public sealed class ActorAppearancePersistence
                     state.Weapons[key] = weapons;
             }
         }
-        if (!state.Models.ContainsKey(key) && !state.Weapons.ContainsKey(key))
+        if (!state.Models.ContainsKey(key) && !state.Weapons.ContainsKey(key)
+            && modified?.Entry.Current.CurrentAppearance?.CustomizeColors.Any(static color => color.IsScale) != true)
             state.ModifiedActors.Remove(key);
         else if (modified is not null)
         {
